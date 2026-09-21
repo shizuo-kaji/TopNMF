@@ -1,108 +1,161 @@
-"""
-Topological NMF Package
+"""TopNMF: composable topologically regularized matrix factorisation."""
 
-Non-negative Matrix Factorization with topological regularisation
-via persistent homology.
-"""
-
-from .model import TopologicalNMF
-
+from .benchmark import (
+    BenchmarkRecord,
+    BenchmarkResult,
+    BenchmarkSuite,
+    CallableAdapter,
+    Factorization,
+    FixedBasisAdapter,
+    LeidenAdapter,
+    NimfaAdapter,
+    NimfaNetworkAdapter,
+    NMFAdapter,
+    OptionalDependencyUnavailable,
+    SklearnNMFAdapter,
+    TopNMFAdapter,
+    edge_line_graph_adjacency,
+    parameter_grid,
+)
+from .config import OptimizationConfig
+from .evaluation import (
+    atom_recovery_score,
+    basis_stability_score,
+    clique_quality_score,
+    component_within_label_mass,
+    evaluate_basis,
+    hoyer_sparsity,
+    normalize_rows,
+    periodicity_gap,
+    periodicity_scores,
+    periodicity_target_loss,
+    per_sample_relative_reconstruction_error,
+    positive_entry_rmse,
+    reconstruction_rmse,
+    relative_reconstruction_error,
+    sampled_average_precision,
+    solve_coefficients_nnls,
+)
 from .losses import (
-    ph_sparsity_loss,
-    target_diagram_loss,
-    weighted_persistence_loss,
-    weighted_total_squared_persistence_loss,
+    diagram_in_dimension,
+    persistence_sparsity,
+    target_persistence,
+    total_squared_persistence,
     total_variation,
-    clique_deviation_loss,
+    weighted_total_squared_persistence,
 )
-
+from .model import TopologicalNMF
 from .optim import (
-    update_V,
-    sparse_opt,
-    sparse_opt_hoyer,
+    initialize_nmf,
     project_rows_max_norm,
-    scale_rows_max_norm,
+    rescale_components_preserving_product,
+    solve_coefficients_mu,
 )
-
-from .utils import (
-    sparsity_score,
-    l1_l2_sq_ratio,
-    svd_initialization,
-    center_point_cloud,
-    center_point_cloud_torch,
-    periodicity_from_diagram,
-    compute_periodicity_score,
-    compute_persistence_diagram,
+from .persistence import (
+    CubicalComplex,
+    GraphFiltrationPH,
+    GudhiVietorisRipsComplex,
+    PersistenceInfo,
+    TimeDelayEmbeddingTorch,
 )
-
-from .persistence import PersistenceInfo
-from .persistence import CubicalComplex
-from .persistence import GudhiVietorisRipsComplex
-from .persistence import TimeDelayEmbeddingTorch
-from .persistence import GraphFiltrationPH
-
-from .visualization import (
-    FitMonitor,
-    plot_gallery,
-    plot_persistence_diagrams,
-    plot_loss,
-    plot_time_series_comparison,
-    plot_fourier_spectrum,
-    plot_gallery_graph,
-    plot_PD_graph,
+from .regularizers import (
+    CallableRegularizer,
+    CliqueRegularizer,
+    DirectFiltration,
+    GraphFiltration,
+    GraphLaplacianRegularizer,
+    HoyerRegularizer,
+    L1Regularizer,
+    PeriodicityRegularizer,
+    PersistenceRegularizer,
+    SlidingWindowFiltration,
+    TotalVariationRegularizer,
 )
-
 from .signal_generation import (
+    generate_edge_weighted_graph,
     generate_ichimatsu_pattern,
     generate_signals,
-    generate_edge_weighted_graph,
     normalize_signals,
 )
+from .utils import (
+    center_point_cloud,
+    center_point_cloud_torch,
+    compute_periodicity_score,
+    compute_persistence_diagram,
+    periodicity_from_diagram,
+    sparsity_score,
+)
 
-__version__ = '1.0.0'  # Keep in sync with pyproject.toml::version
+__version__ = "2.0.0"
+
 __all__ = [
-    # Main class
-    'TopologicalNMF',
-    # Persistence
-    'PersistenceInfo',
-    'CubicalComplex',
-    'GudhiVietorisRipsComplex',
-    'TimeDelayEmbeddingTorch',
-    'GraphFiltrationPH',
-    # Loss functions
-    'ph_sparsity_loss',
-    'target_diagram_loss',
-    'weighted_persistence_loss',
-    'weighted_total_squared_persistence_loss',
-    'clique_deviation_loss',
-    'total_variation',
-    # Optimization
-    'update_V',
-    'sparse_opt',
-    'sparse_opt_hoyer',
-    'project_rows_max_norm',
-    'scale_rows_max_norm',
-    # Utilities
-    'sparsity_score',
-    'l1_l2_sq_ratio',
-    'svd_initialization',
-    'center_point_cloud',
-    'center_point_cloud_torch',
-    'periodicity_from_diagram',
-    'compute_periodicity_score',
-    'compute_persistence_diagram',
-    # Visualization
-    'FitMonitor',
-    'plot_gallery',
-    'plot_persistence_diagrams',
-    'plot_loss',
-    'plot_time_series_comparison',
-    'plot_fourier_spectrum',
-    'plot_gallery_graph',
-    'plot_PD_graph',
-    # Signal generation
-    'generate_ichimatsu_pattern',
-    'generate_signals',
-    'generate_edge_weighted_graph',
-    'normalize_signals',
+    "BenchmarkRecord",
+    "BenchmarkResult",
+    "BenchmarkSuite",
+    "CallableAdapter",
+    "CallableRegularizer",
+    "CliqueRegularizer",
+    "CubicalComplex",
+    "DirectFiltration",
+    "Factorization",
+    "GraphFiltration",
+    "GraphLaplacianRegularizer",
+    "GraphFiltrationPH",
+    "GudhiVietorisRipsComplex",
+    "HoyerRegularizer",
+    "L1Regularizer",
+    "FixedBasisAdapter",
+    "LeidenAdapter",
+    "NimfaAdapter",
+    "NimfaNetworkAdapter",
+    "NMFAdapter",
+    "OptimizationConfig",
+    "OptionalDependencyUnavailable",
+    "PeriodicityRegularizer",
+    "PersistenceInfo",
+    "PersistenceRegularizer",
+    "SklearnNMFAdapter",
+    "SlidingWindowFiltration",
+    "TimeDelayEmbeddingTorch",
+    "TopNMFAdapter",
+    "TopologicalNMF",
+    "TotalVariationRegularizer",
+    "atom_recovery_score",
+    "basis_stability_score",
+    "clique_quality_score",
+    "center_point_cloud",
+    "center_point_cloud_torch",
+    "compute_periodicity_score",
+    "compute_persistence_diagram",
+    "component_within_label_mass",
+    "diagram_in_dimension",
+    "edge_line_graph_adjacency",
+    "evaluate_basis",
+    "generate_edge_weighted_graph",
+    "generate_ichimatsu_pattern",
+    "generate_signals",
+    "hoyer_sparsity",
+    "initialize_nmf",
+    "normalize_rows",
+    "normalize_signals",
+    "periodicity_from_diagram",
+    "periodicity_gap",
+    "periodicity_scores",
+    "periodicity_target_loss",
+    "per_sample_relative_reconstruction_error",
+    "parameter_grid",
+    "persistence_sparsity",
+    "project_rows_max_norm",
+    "positive_entry_rmse",
+    "reconstruction_rmse",
+    "relative_reconstruction_error",
+    "sampled_average_precision",
+    "rescale_components_preserving_product",
+    "solve_coefficients_mu",
+    "solve_coefficients_nnls",
+    "sparsity_score",
+    "target_persistence",
+    "total_squared_persistence",
+    "total_variation",
+    "weighted_total_squared_persistence",
 ]

@@ -5,10 +5,10 @@ build-backend = "hatchling.build"
 [project]
 name = "topnmf"
 # Keep in sync with TopNMF/__init__.py::__version__
-version = "1.0.0"
+version = "2.0.0"
 description = "Non-negative Matrix Factorization with topological regularisation via persistent homology."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
   { name = "TopNMF contributors" }
@@ -25,7 +25,6 @@ classifiers = [
   "Intended Audience :: Science/Research",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -39,10 +38,10 @@ dependencies = [
   "matplotlib>=3.6",
   "tqdm>=4.64",
   "scikit-learn>=1.1",
+  "threadpoolctl>=3.1",
   "cripser>=0.0.24",
   "gudhi>=3.8",
   "networkx>=2.8",
-  "imageio-ffmpeg>=0.4.6",
 ]
 
 [project.optional-dependencies]
@@ -51,15 +50,16 @@ dev = [
   "pytest-cov>=4.0",
 ]
 notebook = [
-  "nimfa>=1.4.0",
   "pandas>=1.5",
   "scikit-image>=0.22",
-  "time-series-nmf>=0.1.0.dev0",
   "wfdb>=4.1",
 ]
-wasserstein = [
-  "POT",
-  "geomloss",
+comparison = [
+  "nimfa>=1.4.0",
+]
+graph-comparison = [
+  "python-igraph>=0.11",
+  "leidenalg>=0.10",
 ]
 
 [tool.pytest.ini_options]

@@ -1,6 +1,6 @@
 """Persistence computation backends for topological data analysis."""
 
-from typing import NamedTuple
+from typing import Any, NamedTuple, Optional
 
 import torch
 
@@ -13,15 +13,20 @@ class PersistenceInfo(NamedTuple):
     ----------
     diagram : torch.Tensor
         Persistence diagram of shape (n_pairs, 2) with birth-death pairs.
-    pairing : torch.Tensor
+    pairing : object
         Coordinate pairings for creator/destroyer simplices.
     dimension : int
         Homology dimension (0, 1, 2, ...).
+    essential : torch.Tensor, optional
+        Boolean mask marking essential pairs. Backends may retain a finite
+        proxy death coordinate so plots remain finite; objective functions use
+        this mask to exclude those pairs from finite-persistence scores.
     """
 
     diagram: torch.Tensor
-    pairing: torch.Tensor
+    pairing: Any
     dimension: int
+    essential: Optional[torch.Tensor] = None
 
 
 try:

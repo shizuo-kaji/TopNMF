@@ -1,9 +1,10 @@
-"""Vietoris-Rips persistence and time-delay embedding."""
+"""Vietoris--Rips persistence and time-delay embedding."""
 
+from typing import Any, List, Optional, Sequence
+
+import gudhi
 import numpy as np
 import torch
-import gudhi
-from typing import Optional, List
 
 from . import PersistenceInfo
 
@@ -20,12 +21,28 @@ class TimeDelayEmbeddingTorch(torch.nn.Module):
         Time delay between copies.
     """
 
-    def __init__(self, dim: int = 3, delay: int = 1):
+    def __init__(self, dim: int = 3, delay: int = 1) -> None:
         super().__init__()
+        if dim <= 0 or delay <= 0:
+            raise ValueError("dim and delay must be positive")
         self.dim = dim
         self.delay = delay
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Embed one time series with a strided tensor stack.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            One-dimensional signal.
+
+        Returns
+        -------
+        torch.Tensor
+            Point-by-delay-coordinate matrix.
+        """
+        if x.ndim != 1:
+            raise ValueError("time-delay embedding expects a one-dimensional signal")
         N = x.shape[0]
         d = self.dim
         tau = self.delay
@@ -57,22 +74,43 @@ class GudhiVietorisRipsComplex:
     """
 
     def __init__(self, dim: int = 1, p: int = 2,
-                 max_edge_length: Optional[float] = None):
+                 max_edge_length: Optional[float] = None) -> None:
         if dim < 0:
             raise ValueError(f"dim must be non-negative, got {dim}")
         if p != 2:
             raise ValueError("GudhiVietorisRipsComplex currently supports only p=2")
+        if max_edge_length is not None and max_edge_length <= 0:
+            raise ValueError("max_edge_length must be positive when provided")
         self.dim = dim
         self.p = p
         self.max_edge_length = max_edge_length
 
-    def _extract_indices(self, gens, h_dim: int, device) -> torch.Tensor:
-        """Pull the generator index array for homology dimension ``h_dim``.
+    def _extract_indices(
+        self,
+        gens: Sequence[Any],
+        h_dim: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Pull generator indices for one homology dimension.
 
         ``flag_persistence_generators()`` returns
         ``(dim0_finite (n,3), [dim>=1 arrays (n,4)], dim0_essential, [essential higher])``.
-        Essential (infinite) H0 generators (``gens[2]``) are intentionally
-        dropped here; infinite deaths in finite bars are handled below.
+        Essential generators are intentionally omitted because the built-in
+        Rips objectives operate on finite bars.
+
+        Parameters
+        ----------
+        gens : sequence
+            GUDHI flag-persistence generator tuple.
+        h_dim : int
+            Homology dimension.
+        device : torch.device
+            Destination device.
+
+        Returns
+        -------
+        torch.Tensor
+            Integer generator-index matrix.
         """
         if h_dim == 0:
             arr = gens[0]
@@ -87,6 +125,24 @@ class GudhiVietorisRipsComplex:
         return torch.as_tensor(np.asarray(arr), dtype=torch.long, device=device)
 
     def __call__(self, point_cloud: torch.Tensor) -> List[PersistenceInfo]:
+        """Compute differentiable-value Rips persistence.
+
+        Parameters
+        ----------
+        point_cloud : torch.Tensor
+            Point-by-coordinate matrix.
+
+        Returns
+        -------
+        list of PersistenceInfo
+            Finite persistence information by dimension.
+        """
+        if point_cloud.ndim != 2 or point_cloud.shape[0] == 0:
+            raise ValueError("point_cloud must be a non-empty point-by-coordinate matrix")
+        if not point_cloud.is_floating_point():
+            raise TypeError("point_cloud must be floating point")
+        if not torch.isfinite(point_cloud).all():
+            raise ValueError("point_cloud must contain only finite values")
         points_np = point_cloud.detach().cpu().numpy()
         rips = (
             gudhi.RipsComplex(points=points_np)
@@ -108,6 +164,7 @@ class GudhiVietorisRipsComplex:
                     pairing=torch.empty((0, indices.shape[1]), dtype=torch.long,
                                         device=point_cloud.device),
                     dimension=h_dim,
+                    essential=torch.empty((0,), dtype=torch.bool, device=point_cloud.device),
                 ))
                 continue
 
@@ -125,24 +182,13 @@ class GudhiVietorisRipsComplex:
                 births = torch.zeros_like(deaths)
                 birth_death = torch.stack([births, deaths], dim=1)
 
-            deaths = birth_death[:, 1].clone()  # Clone to avoid in-place issues
-            finite_deaths = deaths[torch.isfinite(deaths)]
-            if len(finite_deaths) > 0:
-                replacement_val = torch.max(finite_deaths)
-            elif birth_death.shape[0] > 0:
-                replacement_val = torch.max(birth_death[:, 0])
-            else:
-                replacement_val = 0.0 # Should not happen given check above
-
-            deaths[~torch.isfinite(deaths)] = replacement_val
-
-            # Reconstruct diagram with replaced infinite deaths
-            diagram = torch.stack([birth_death[:, 0], deaths], dim=1)
-
             result.append(PersistenceInfo(
-                diagram=diagram,
-                pairing=indices, # Store the indices as pairing info
+                diagram=birth_death,
+                pairing=indices,
                 dimension=h_dim,
+                essential=torch.zeros(
+                    birth_death.shape[0], dtype=torch.bool, device=point_cloud.device
+                ),
             ))
 
         return result

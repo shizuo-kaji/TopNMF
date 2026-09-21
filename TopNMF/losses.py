@@ -1,359 +1,286 @@
-"""Loss functions for topological NMF optimisation.
+"""Differentiable reconstruction and persistence-diagram scores."""
 
-All persistence-based losses share the calling convention
-``fn(diagrams, PH_dims, target_diagrams=None, device='cpu', **kwargs)`` so they
-are interchangeable as the ``ph_loss_fn`` of :class:`~TopNMF.model.TopologicalNMF`.
-The single tunable exponent of each loss is named ``power``.
-"""
+from __future__ import annotations
+
+from typing import Iterable, Mapping, Optional, Sequence
 
 import torch
-from typing import List, Optional, Dict
 
-from .utils import l1_l2_sq_ratio
+from .persistence import PersistenceInfo
 
-try:
-    import geomloss
-except ImportError:
-    geomloss = None
 
-def _get_diagram(diagrams: List, dim: int) -> Optional[torch.Tensor]:
-    """
-    Return the birth-death tensor for homology dimension ``dim``.
-
-    Accepts either a list of :class:`~TopNMF.persistence.PersistenceInfo`
-    objects (with a ``.diagram`` attribute) or a list of raw (n, 2) tensors.
-    Returns None when ``dim`` is out of range.
+def diagram_in_dimension(
+    diagrams: Sequence[PersistenceInfo],
+    dimension: int,
+    *,
+    finite_only: bool = True,
+    include_essential: bool = False,
+) -> Optional[torch.Tensor]:
+    """Return one homology dimension from persistence output.
 
     Parameters
     ----------
-    diagrams : List
-        Persistence diagrams, indexed by homology dimension.
-    dim : int
-        Homology dimension to extract.
+    diagrams : sequence of PersistenceInfo
+        Persistence information returned by a backend.
+    dimension : int
+        Homology dimension to select.
+    finite_only : bool, default=True
+        Remove pairs with a non-finite coordinate.
+    include_essential : bool, default=False
+        Keep essential pairs. Only backends that truncate essential deaths at
+        a meaningful value give these a usable lifetime; see
+        :class:`~TopNMF.persistence.GraphFiltrationPH`, whose one-dimensional
+        classes are all essential and are truncated at the end of the
+        filtration.
 
     Returns
     -------
     torch.Tensor or None
-        The (n, 2) diagram tensor, or None if ``dim`` is out of range.
+        Selected birth--death array, or ``None`` if the dimension is absent.
     """
-    if dim < 0 or dim >= len(diagrams):
+    info = next((entry for entry in diagrams if entry.dimension == dimension), None)
+    if info is None:
         return None
-    entry = diagrams[dim]
-    return entry.diagram if hasattr(entry, "diagram") else entry
+    diagram = info.diagram
+    if diagram.shape[0] == 0:
+        return diagram
+    mask = torch.ones(diagram.shape[0], dtype=torch.bool, device=diagram.device)
+    if finite_only:
+        mask = mask & torch.isfinite(diagram).all(dim=1)
+    if not include_essential and info.essential is not None:
+        mask = mask & ~info.essential
+    if bool(mask.all()):
+        return diagram
+    return diagram[mask]
 
 
-def total_variation(v: torch.Tensor) -> torch.Tensor:
-    """
-    Squared total variation for 1-D or 2-D tensors.
-
-    For 1-D: sum_i (v[i+1] - v[i])^2
-    For 2-D: sqrt(sum row-diffs^2) + sqrt(sum col-diffs^2)
-
-    Parameters
-    ----------
-    v : torch.Tensor
-        Input tensor with 1 or 2 dimensions.
-
-    Returns
-    -------
-    torch.Tensor
-        Total variation as a scalar tensor.
-    """
-    if v.ndim == 1:
-        return torch.diff(v).pow(2).sum()
-
-    if v.ndim == 2:
-        tv_rows = torch.diff(v, dim=0).pow(2).sum()
-        tv_cols = torch.diff(v, dim=1).pow(2).sum()
-        return tv_rows.sqrt() + tv_cols.sqrt()
-
-    raise ValueError(f"total_variation expects a 1D or 2D tensor, got {v.ndim}D")
-
-
-def ph_sparsity_loss(diagrams: List, PH_dims: List[int],
-                     target_diagrams: Optional[List] = None,
-                     device: str = 'cpu') -> torch.Tensor:
-    """
-    Persistence sparsity loss (L1^2 / L2^2 ratio of persistence values).
+def persistence_values(
+    diagrams: Sequence[PersistenceInfo],
+    dimensions: Iterable[int],
+    *,
+    absolute: bool = True,
+    include_essential: bool = False,
+) -> list[torch.Tensor]:
+    """Collect persistence values for requested dimensions.
 
     Parameters
     ----------
-    diagrams : List
-        Persistence diagrams from a complex.
-    PH_dims : List[int]
-        Homology dimensions to consider.
-    target_diagrams : Optional[List]
-        Not used (kept for signature compatibility).
-    device : str
-        Computing device.
+    diagrams : sequence of PersistenceInfo
+        Persistence information returned by a backend.
+    dimensions : iterable of int
+        Homology dimensions to include.
+    absolute : bool, default=True
+        Return absolute lifetimes. This makes the score independent of whether
+        a superlevel filtration is represented in increasing or decreasing
+        coordinates.
+    include_essential : bool, default=False
+        Include essential pairs, whose death coordinate is meaningful only for
+        backends that truncate it.
 
     Returns
     -------
-    torch.Tensor
-        Computed loss value.
+    list of torch.Tensor
+        One lifetime tensor per non-empty dimension.
     """
-    pers_parts = []
-    for dim in PH_dims:
-        D = _get_diagram(diagrams, dim)
-        if D is None or D.shape[0] == 0:
+    values: list[torch.Tensor] = []
+    for dimension in dimensions:
+        diagram = diagram_in_dimension(
+            diagrams, int(dimension), finite_only=True, include_essential=include_essential
+        )
+        if diagram is None or diagram.shape[0] == 0:
             continue
-        pers_parts.append((D[:, 1] - D[:, 0]).reshape(-1))
-    if not pers_parts:
-        return torch.tensor(0., device=device)
-    pers = torch.cat(pers_parts)
-    return l1_l2_sq_ratio(pers)
+        lifetime = diagram[:, 1] - diagram[:, 0]
+        values.append(lifetime.abs() if absolute else lifetime)
+    return values
 
 
-def target_diagram_loss(diagrams: List, PH_dims: List[int],
-                        target_diagrams: Optional[List] = None,
-                        device: str = 'cpu', power: int = 2,
-                        remove_longest: Optional[Dict[int, bool]] = None) -> torch.Tensor:
-    """
-    Element-wise comparison of sorted persistence values against a target diagram.
+def total_squared_persistence(
+    diagrams: Sequence[PersistenceInfo],
+    dimensions: Iterable[int] = (0,),
+    *,
+    include_essential: bool = False,
+) -> torch.Tensor:
+    """Return total squared persistence.
 
     Parameters
     ----------
-    diagrams : List
-        Persistence diagrams from a complex.
-    PH_dims : List[int]
-        Homology dimensions to consider.
-    target_diagrams : Optional[List]
-        Target persistence diagrams for each dimension.
-    device : str
-        Computing device.
-    power : int
-        Exponent applied to the persistence differences.
-    remove_longest : Optional[Dict[int, bool]]
-        Whether to remove the longest persistence for each dimension.
+    diagrams : sequence of PersistenceInfo
+        Persistence information returned by a backend.
+    dimensions : iterable of int, default=(0,)
+        Homology dimensions to include.
+    include_essential : bool, default=False
+        Include essential pairs. Set this for a graph filtration, whose
+        one-dimensional classes are all essential and are truncated at the end
+        of the filtration.
 
     Returns
     -------
     torch.Tensor
-        Computed loss value.
+        Sum of squared lifetimes.
     """
-    if target_diagrams is None:
-        raise ValueError("target_diagrams must be provided for target_diagram_loss")
-
-    if remove_longest is None:
-        remove_longest = {0: True, 1: False}
-
-    loss = torch.tensor(0., device=device)
-
-    for dim in PH_dims:
-        D1 = _get_diagram(diagrams, dim)
-        if D1 is None:
-            continue
-        D2 = target_diagrams[dim]
-
-        pers1 = torch.diff(D1, dim=1).reshape(-1)
-        pers1, _ = torch.sort(pers1, dim=0)
-        if remove_longest.get(dim, False) and len(pers1) > 0:
-            pers1 = pers1[:-1]
-
-        pers2 = torch.diff(D2, dim=1).reshape(-1)
-        pers2, _ = torch.sort(pers2, dim=0)
-
-        if len(pers1) > len(pers2):
-            p = len(pers1) - len(pers2)
-            loss += pers1[:p].abs().pow(power).sum()
-            if len(pers2) > 0:
-                loss += (pers1[p:] - pers2).abs().pow(power).sum()
-        else:
-            p = len(pers2) - len(pers1)
-            loss += pers2[:p].abs().pow(power).sum()
-            if len(pers1) > 0:
-                loss += (pers2[p:] - pers1).abs().pow(power).sum()
-
-    return loss
+    values = persistence_values(diagrams, dimensions, include_essential=include_essential)
+    if values:
+        return torch.cat(values).square().sum()
+    if diagrams:
+        return diagrams[0].diagram.new_zeros(())
+    return torch.tensor(0.0)
 
 
-def weighted_persistence_loss(diagrams: List, PH_dims: List[int],
-                              target_diagrams: Optional[List] = None,
-                              device: str = 'cpu', power: int = 2,
-                              remove_longest: bool = True) -> torch.Tensor:
-    """
-    Weighted persistence loss: weights births by ``(1 - |deaths|)``.
+def weighted_total_squared_persistence(
+    diagrams: Sequence[PersistenceInfo],
+    dimensions: Iterable[int] = (0,),
+    *,
+    power: float = 2.0,
+    include_essential: bool = False,
+) -> torch.Tensor:
+    """Return the manuscript's death-weighted total squared persistence.
+
+    The score is ``sum (1 - d)^power (b - d)^2`` over finite pairs. It is
+    intended for maximum-normalised superlevel filtrations whose diagram
+    coordinates use the original ``[0, 1]`` value scale.
 
     Parameters
     ----------
-    diagrams : List
-        Persistence diagrams from a complex.
-    PH_dims : List[int]
-        Homology dimensions to consider.
-    target_diagrams : Optional[List]
-        Not used (kept for signature compatibility).
-    device : str
-        Computing device.
-    power : int
-        Exponent applied to the weighted persistence.
-    remove_longest : bool
-        Whether to remove the longest persistence interval.
+    diagrams : sequence of PersistenceInfo
+        Persistence information returned by a backend.
+    dimensions : iterable of int, default=(0,)
+        Homology dimensions to include.
+    power : float, default=2
+        Death-coordinate weight exponent.
+    include_essential : bool, default=False
+        Include essential pairs whose death coordinate has been truncated.
 
     Returns
     -------
     torch.Tensor
-        Total weighted topological loss.
+        Weighted sum of squared lifetimes.
     """
-    loss = torch.tensor(0., device=device)
-
-    for dim in PH_dims:
-        D = _get_diagram(diagrams, dim)
-        if D is None or D.shape[0] == 0:
+    terms: list[torch.Tensor] = []
+    for dimension in dimensions:
+        diagram = diagram_in_dimension(
+            diagrams, int(dimension), finite_only=True, include_essential=include_essential
+        )
+        if diagram is None or diagram.shape[0] == 0:
             continue
-
-        births = D[:, 0]
-        deaths = D[:, 1]
-        persistence = (deaths - births).abs()
-
-        if remove_longest and len(persistence) > 0:
-            longest_idx = torch.argmax(persistence)
-            mask = torch.ones(len(D), dtype=torch.bool, device=D.device)
-            mask[longest_idx] = False
-            births, deaths, persistence = births[mask], deaths[mask], persistence[mask]
-
-        weights = (1.0 - torch.abs(deaths)).clamp(min=0)
-        loss += (weights * persistence).pow(power).sum()
-
-    return loss
+        births, deaths = diagram[:, 0], diagram[:, 1]
+        terms.append(
+            ((1.0 - deaths).clamp_min(0.0).pow(power) * (births - deaths).square()).sum()
+        )
+    if terms:
+        return torch.stack(terms).sum()
+    if diagrams:
+        return diagrams[0].diagram.new_zeros(())
+    return torch.tensor(0.0)
 
 
-def weighted_total_squared_persistence_loss(
-    diagrams: List,
-    PH_dims: List[int],
-    target_diagrams: Optional[List] = None,
-    device: str = 'cpu',
+def persistence_sparsity(
+    diagrams: Sequence[PersistenceInfo],
+    dimensions: Iterable[int] = (0,),
+    *,
+    epsilon: float = 1e-12,
+) -> torch.Tensor:
+    """Return ``L1^2 / L2^2`` for all finite lifetimes.
+
+    Parameters
+    ----------
+    diagrams : sequence of PersistenceInfo
+        Persistence information returned by a backend.
+    dimensions : iterable of int, default=(0,)
+        Homology dimensions to include.
+    epsilon : float, default=1e-12
+        Numerical denominator floor.
+
+    Returns
+    -------
+    torch.Tensor
+        Scale-invariant concentration score, or zero for an empty diagram.
+    """
+    values = persistence_values(diagrams, dimensions)
+    if not values:
+        if diagrams:
+            return diagrams[0].diagram.new_zeros(())
+        return torch.tensor(0.0)
+    persistence = torch.cat(values)
+    return persistence.sum().square() / persistence.square().sum().clamp_min(epsilon)
+
+
+def target_persistence(
+    diagrams: Sequence[PersistenceInfo],
+    targets: Mapping[int, torch.Tensor],
+    *,
     power: float = 2.0,
 ) -> torch.Tensor:
-    """
-    Weighted total squared persistence loss.
+    """Match sorted persistence lifetimes to target lifetimes.
 
-    Computes
-    ``sum_{(b, d) in PH_k^fin} (1 - d)^power (d - b)^2``
-    over the requested homology dimensions. The ``target_diagrams`` argument is
-    ignored and kept for compatibility with :class:`TopologicalNMF`.
+    Unmatched lifetimes are paired with the diagonal (zero lifetime). This is
+    a one-dimensional lifetime comparison, not a Wasserstein distance between
+    full birth--death coordinates.
 
     Parameters
     ----------
-    diagrams : List
-        Persistence diagrams from a complex.
-    PH_dims : List[int]
-        Homology dimensions to consider.
-    target_diagrams : Optional[List]
-        Not used (kept for signature compatibility).
-    device : str
-        Computing device.
-    power : float
-        Death-value weight exponent. ``power=2`` gives :math:`WTP_2^{(k)}`.
+    diagrams : sequence of PersistenceInfo
+        Persistence information returned by a backend.
+    targets : mapping of int to torch.Tensor
+        Target birth--death arrays keyed by homology dimension.
+    power : float, default=2
+        Error exponent.
 
     Returns
     -------
     torch.Tensor
-        Total weighted squared persistence over finite intervals.
+        Aggregate matching penalty.
     """
-    loss = torch.tensor(0., device=device)
+    if diagrams:
+        reference = diagrams[0].diagram
+    elif targets:
+        first_target = next(iter(targets.values()))
+        reference = torch.as_tensor(first_target)
+    else:
+        return torch.tensor(0.0)
+    total = reference.new_zeros(())
+    for dimension, target in targets.items():
+        current = diagram_in_dimension(diagrams, int(dimension), finite_only=True)
+        current_life = (
+            reference.new_empty((0,))
+            if current is None
+            else (current[:, 1] - current[:, 0]).abs()
+        )
+        target_t = torch.as_tensor(target, dtype=reference.dtype, device=reference.device)
+        target_life = (target_t[:, 1] - target_t[:, 0]).abs()
+        current_life = torch.sort(current_life, descending=True).values
+        target_life = torch.sort(target_life, descending=True).values
+        width = max(current_life.numel(), target_life.numel())
+        left = torch.nn.functional.pad(current_life, (0, width - current_life.numel()))
+        right = torch.nn.functional.pad(target_life, (0, width - target_life.numel()))
+        total = total + (left - right).abs().pow(power).sum()
+    return total
 
-    for dim in PH_dims:
-        D = _get_diagram(diagrams, dim)
-        if D is None or D.shape[0] == 0:
-            continue
 
-        finite_mask = torch.isfinite(D).all(dim=1)
-        if not finite_mask.any():
-            continue
-        D = D[finite_mask]
-
-        births = D[:, 0]
-        deaths = D[:, 1]
-        loss += ((1.0 - deaths).pow(power) * (deaths - births).pow(2)).sum()
-
-    return loss
-
-
-def clique_deviation_loss(diagrams: List, PH_dims: List[int],
-                          target_diagrams: Optional[List] = None,
-                          device: str = 'cpu', alpha: float = 1.0,
-                          power: int = 2,
-                          remove_longest: Optional[Dict[int, bool]] = None) -> torch.Tensor:
-    """
-    Clique deviation loss: negated target-diagram loss (for maximisation).
+def total_variation(value: torch.Tensor) -> torch.Tensor:
+    """Return squared anisotropic total variation over every tensor axis.
 
     Parameters
     ----------
-    diagrams : List
-        Persistence diagrams from a complex.
-    PH_dims : List[int]
-        Homology dimensions to consider.
-    target_diagrams : List
-        Target persistence diagrams.
-    device : str
-        Computing device.
-    alpha : float
-        Weight for higher dimensions (dim > 0).
-    power : int
-        Exponent forwarded to :func:`target_diagram_loss`.
-    remove_longest : Dict[int, bool], optional
-        Whether to remove the longest persistence for each dimension.
+    value : torch.Tensor
+        One-dimensional signal or multidimensional grid.
 
     Returns
     -------
     torch.Tensor
-        Computed loss value (typically negative).
+        Sum of squared adjacent differences.
     """
-    loss_PH = torch.tensor(0., device=device)
-    if remove_longest is None:
-        remove_longest = {}
-
-    for dim in PH_dims:
-        term = target_diagram_loss(diagrams, [dim], target_diagrams, device,
-                                   power=power, remove_longest=remove_longest)
-        loss_PH -= (alpha * term) if dim > 0 else term
-
-    return loss_PH
+    if value.ndim == 0:
+        raise ValueError("total_variation expects at least one dimension")
+    terms = [torch.diff(value, dim=axis).square().sum() for axis in range(value.ndim)]
+    return torch.stack(terms).sum()
 
 
-def wasserstein_reconstruction_loss(
-    recon: torch.Tensor,
-    target: torch.Tensor,
-    data_shape: tuple,
-    blur: float = 0.05,
-    reach: float = 1.0
-) -> torch.Tensor:
-    """
-    Computes an unbalanced Sinkhorn/Wasserstein divergence between reconstructions and targets.
-    
-    Parameters
-    ----------
-    recon : torch.Tensor
-        Reconstructed data matrix, shape (batch_size, n_features).
-    target : torch.Tensor
-        Target data matrix, shape (batch_size, n_features).
-    data_shape : tuple
-        Spatial dimensions of each sample, e.g., (height, width).
-    blur : float
-        Sinkhorn regularization parameter.
-    reach : float
-        Reach parameter for unbalanced optimal transport.
-        
-    Returns
-    -------
-    torch.Tensor
-        The computed Wasserstein loss.
-    """
-    if geomloss is None:
-        raise ImportError("geomloss is required for wasserstein_reconstruction_loss.")
-
-    device = recon.device
-    batch_size = recon.shape[0]
-    height, width = data_shape
-
-    x_coord = torch.linspace(0, 1, height, device=device)
-    y_coord = torch.linspace(0, 1, width, device=device)
-    grid = torch.stack(torch.meshgrid(x_coord, y_coord, indexing='ij'), dim=-1).reshape(height * width, 2)
-    grid = grid.unsqueeze(0).expand(batch_size, -1, -1).contiguous()
-
-    # Ensure non-negativity
-    recon_pos = torch.nn.functional.relu(recon).contiguous()
-    target_pos = torch.nn.functional.relu(target).contiguous()
-
-    sl = geomloss.SamplesLoss(loss='sinkhorn', p=2, blur=blur, reach=reach)
-    return sl(recon_pos, grid, target_pos, grid).mean()
+__all__ = [
+    "diagram_in_dimension",
+    "persistence_sparsity",
+    "persistence_values",
+    "target_persistence",
+    "total_squared_persistence",
+    "total_variation",
+    "weighted_total_squared_persistence",
+]

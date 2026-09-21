@@ -72,13 +72,13 @@ def test_cubical_complex_batched_forward_structure():
     mod, _ = _load_module()
     torch = pytest.importorskip("torch")
 
-    x = torch.rand(2, 3, 5, 5, dtype=torch.float64)
+    x = torch.rand(2, 5, 5, dtype=torch.float64)
     cc = mod.CubicalComplex(mode="V")
-    persistence = cc(x)
+    persistence = cc.batch(x)
 
     assert len(persistence) == 2
-    assert len(persistence[0]) == 3
-    assert len(persistence[0][0]) == 2
+    assert len(persistence[0]) == 2
+    assert all(info.dimension == index for index, info in enumerate(persistence[0]))
 
 
 def test_cubical_complex_superlevel_diagram_values_use_original_tensor():

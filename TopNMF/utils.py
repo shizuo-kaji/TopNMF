@@ -11,34 +11,6 @@ from gudhi.point_cloud.timedelay import TimeDelayEmbedding
 SQRT3 = float(np.sqrt(3.0))
 
 
-def l1_l2_sq_ratio(x: torch.Tensor, dim: Optional[int] = None,
-                   eps: float = 1e-10) -> torch.Tensor:
-    """
-    Ratio ``(sum |x|)^2 / (sum x^2 + eps)`` of a tensor.
-
-    This quantity ranges from 1 (a single non-zero entry) to ``n`` (all entries
-    equal) and underlies several sparsity-related losses in the package.
-
-    Parameters
-    ----------
-    x : torch.Tensor
-        Input tensor.
-    dim : int, optional
-        Reduction dimension. If None, reduce over all elements and return a
-        scalar; otherwise reduce along ``dim`` and return one value per slice.
-    eps : float
-        Numerical stability constant added to the denominator.
-
-    Returns
-    -------
-    torch.Tensor
-        The L1^2 / L2^2 ratio.
-    """
-    l1_sq = x.abs().sum(dim=dim) ** 2
-    l2_sq = (x ** 2).sum(dim=dim)
-    return l1_sq / (l2_sq + eps)
-
-
 def sparsity_score(v: torch.Tensor, eps: float = 1e-10) -> Union[float, torch.Tensor]:
     """
     Hoyer sparsity score in [0, 1] (0 = dense, 1 = maximally sparse).
@@ -56,38 +28,17 @@ def sparsity_score(v: torch.Tensor, eps: float = 1e-10) -> Union[float, torch.Te
         Sparsity score. Returns a tensor when ``v`` requires gradients.
     """
     n = v.numel()
+    if n <= 1:
+        score = torch.ones((), dtype=v.dtype, device=v.device)
+        return score if v.requires_grad else float(score)
     l1_norm = v.abs().sum()
     l2_norm = (v ** 2).sum().sqrt()
-
-    score = (np.sqrt(n) - l1_norm / (l2_norm + eps)) / (np.sqrt(n) - 1)
+    dense_ratio = torch.as_tensor(np.sqrt(n), dtype=v.dtype, device=v.device)
+    ratio = torch.where(l2_norm > eps, l1_norm / l2_norm, dense_ratio)
+    score = ((np.sqrt(n) - ratio) / (np.sqrt(n) - 1)).clamp(0.0, 1.0)
     if score.requires_grad:
         return score
     return float(score.item())
-
-
-def svd_initialization(X: np.ndarray, n_components: int) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Initialise W and V for NMF via truncated SVD with absolute-value projection.
-
-    Parameters
-    ----------
-    X : np.ndarray
-        Input data matrix of shape (n_samples, n_features)
-    n_components : int
-        Number of components
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        (W, V) initialised factor matrices
-    """
-    U, S, VT = np.linalg.svd(X, full_matrices=False)
-    U = U[:, :n_components]
-    S = np.diag(S[:n_components])
-    VT = VT[:n_components, :]
-    W = np.abs(U @ np.sqrt(S))
-    V = np.abs(np.sqrt(S) @ VT)
-    return W, V
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +46,22 @@ def svd_initialization(X: np.ndarray, n_components: int) -> tuple[np.ndarray, np
 # ---------------------------------------------------------------------------
 
 def center_point_cloud(X: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """Centre and normalise a NumPy point cloud (project perpendicular to all-ones, then L2-normalise)."""
+    """Centre coordinate rows and L2-normalize them.
+
+    Parameters
+    ----------
+    X : np.ndarray
+        Point-by-coordinate matrix.
+    eps : float, default=1e-12
+        Zero-norm threshold.
+
+    Returns
+    -------
+    np.ndarray
+        Centered point cloud with constant rows mapped to zero.
+    """
+    if X.ndim != 2:
+        raise ValueError("X must be a point-by-coordinate matrix")
     one = np.ones(X.shape[1], dtype=X.dtype)
     projection = (X @ one) / (one @ one)
     centered = X - np.outer(projection, one)
@@ -104,7 +70,22 @@ def center_point_cloud(X: np.ndarray, eps: float = 1e-12) -> np.ndarray:
 
 
 def center_point_cloud_torch(X: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-    """Centre and normalise a PyTorch point cloud (differentiable)."""
+    """Centre coordinate rows and L2-normalize them differentiably.
+
+    Parameters
+    ----------
+    X : torch.Tensor
+        Point-by-coordinate matrix.
+    eps : float, default=1e-12
+        Norm floor.
+
+    Returns
+    -------
+    torch.Tensor
+        Centered and normalized point cloud.
+    """
+    if X.ndim != 2:
+        raise ValueError("X must be a point-by-coordinate matrix")
     device = X.device
     one = torch.ones(X.shape[1], dtype=X.dtype, device=device)
     projection = (X @ one) / (one @ one)
@@ -136,6 +117,11 @@ def periodicity_from_diagram(diagram: Union[torch.Tensor, object],
         Scalar periodicity score (0 if the diagram is empty).
     """
     pd = diagram.diagram if hasattr(diagram, "diagram") else diagram
+    essential = getattr(diagram, "essential", None)
+    if essential is not None:
+        pd = pd[~essential]
+    if pd.shape[0] > 0:
+        pd = pd[torch.isfinite(pd).all(dim=1)]
     if pd.shape[0] == 0:
         return torch.zeros((), dtype=pd.dtype, device=pd.device)
     persistence = (pd[:, 1] - pd[:, 0])
@@ -165,7 +151,8 @@ def compute_persistence_diagram(signal: np.ndarray, embedding_dim: int = 30,
     -------
     dict
         Keys: 'dgms' (list of (n, 2) NumPy birth-death arrays per dimension),
-        'embedded', 'centered'.
+        'info' (the backend :class:`~TopNMF.persistence.PersistenceInfo` list,
+        which also carries the essential mask), 'embedded', 'centered'.
     """
     from .persistence import GudhiVietorisRipsComplex
 
@@ -178,6 +165,7 @@ def compute_persistence_diagram(signal: np.ndarray, embedding_dim: int = 30,
     dgms = [info.diagram.detach().cpu().numpy() for info in pers_info]
     return {
         'dgms': dgms,
+        'info': pers_info,
         'embedded': embedded,
         'centered': centered,
     }
@@ -206,8 +194,9 @@ def compute_periodicity_score(signal: np.ndarray, embedding_dim: int = 30,
     """
     result = compute_persistence_diagram(
         signal, embedding_dim=embedding_dim, tau=tau, max_dim=max_dim)
-    dgms = result['dgms']
-    if len(dgms) > 1 and len(dgms[1]) > 0:
-        h1 = torch.as_tensor(dgms[1], dtype=torch.float)
-        return float(periodicity_from_diagram(h1))
-    return 0.0
+    # Pass the backend object, not a bare array: the essential mask has to be
+    # honoured so that this score matches the one the regularizer optimises.
+    info = next((entry for entry in result['info'] if entry.dimension == 1), None)
+    if info is None or info.diagram.shape[0] == 0:
+        return 0.0
+    return float(periodicity_from_diagram(info))

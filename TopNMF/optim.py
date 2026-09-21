@@ -1,239 +1,228 @@
-"""NMF optimization utilities: sparse projections and multiplicative updates."""
+"""Initialization, projection, and inference utilities for NMF."""
+
+from __future__ import annotations
 
 import numpy as np
 import torch
 
 
-def update_V(X: torch.Tensor, W: torch.Tensor, V: torch.Tensor,
-             target_L1: float, device: str = 'cpu') -> torch.Tensor:
-    """
-    Update matrix V using sparse optimization with cached Gram matrix.
+def initialize_nmf(
+    matrix: np.ndarray,
+    n_components: int,
+    *,
+    method: str = "nndsvda",
+    random_state: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Initialize non-negative factors without relying on private APIs.
 
     Parameters
     ----------
-    X : torch.Tensor
-        Input data matrix of shape (n_samples, n_features)
-    W : torch.Tensor
-        Weight matrix of shape (n_samples, n_components)
-    V : torch.Tensor
-        Basis matrix of shape (n_components, n_features)
-    target_L1 : float
-        Target L1 norm for sparsity constraint
-    device : str
-        Device for computation
+    matrix : np.ndarray
+        Non-negative sample-by-feature matrix.
+    n_components : int
+        Factorisation rank.
+    method : {"random", "nndsvd", "nndsvda", "nndsvdar"}
+        Initialisation strategy.
+    random_state : int, optional
+        Seed for local random draws.
 
     Returns
     -------
-    torch.Tensor
-        Updated V matrix
+    coefficients, components : tuple of np.ndarray
+        Initial factors with shapes ``(n_samples, n_components)`` and
+        ``(n_components, n_features)``.
     """
-    WtW = W.T @ W
-    cache = -W.T @ X + WtW @ V
-
-    for i in range(V.shape[0]):
-        C = cache[i] - WtW[i, i] * V[i]
-        vi = torch.as_tensor(
-            sparse_opt(-C.to('cpu').detach().numpy(), target_L1),
-            device=device,
+    data = np.asarray(matrix, dtype=float)
+    if data.ndim != 2:
+        raise ValueError("matrix must be two-dimensional")
+    if n_components <= 0:
+        raise ValueError("n_components must be positive")
+    if np.any(data < 0) or not np.isfinite(data).all():
+        raise ValueError("matrix must be finite and non-negative")
+    rng = np.random.default_rng(random_state)
+    if method == "random":
+        scale = np.sqrt(max(float(data.mean()), np.finfo(float).eps) / n_components)
+        return (
+            rng.random((data.shape[0], n_components)) * scale,
+            rng.random((n_components, data.shape[1])) * scale,
         )
-        cache = cache + torch.outer(WtW[:, i], vi - V[i])
-        V[i] = vi
+    if method not in {"nndsvd", "nndsvda", "nndsvdar"}:
+        raise ValueError(f"unknown NMF initialisation: {method!r}")
+    if n_components > min(data.shape):
+        raise ValueError("NNDSVD requires n_components <= min(matrix.shape)")
 
-    return V
+    left, singular_values, right_t = np.linalg.svd(data, full_matrices=False)
+    coefficients = np.zeros((data.shape[0], n_components), dtype=float)
+    components = np.zeros((n_components, data.shape[1]), dtype=float)
+    coefficients[:, 0] = np.sqrt(singular_values[0]) * np.abs(left[:, 0])
+    components[0] = np.sqrt(singular_values[0]) * np.abs(right_t[0])
+    for index in range(1, n_components):
+        left_positive = np.maximum(left[:, index], 0.0)
+        left_negative = np.maximum(-left[:, index], 0.0)
+        right_positive = np.maximum(right_t[index], 0.0)
+        right_negative = np.maximum(-right_t[index], 0.0)
+        positive_product = np.linalg.norm(left_positive) * np.linalg.norm(right_positive)
+        negative_product = np.linalg.norm(left_negative) * np.linalg.norm(right_negative)
+        if positive_product >= negative_product:
+            left_part, right_part, norm_product = left_positive, right_positive, positive_product
+        else:
+            left_part, right_part, norm_product = left_negative, right_negative, negative_product
+        if norm_product <= np.finfo(float).eps:
+            continue
+        scale = np.sqrt(singular_values[index] * norm_product)
+        coefficients[:, index] = scale * left_part / np.linalg.norm(left_part)
+        components[index] = scale * right_part / np.linalg.norm(right_part)
+
+    if method == "nndsvda":
+        fill = float(data.mean())
+        coefficients[coefficients == 0] = fill
+        components[components == 0] = fill
+    elif method == "nndsvdar":
+        fill = float(data.mean()) / 100.0
+        coefficient_zeros = coefficients == 0
+        component_zeros = components == 0
+        coefficients[coefficient_zeros] = fill * rng.random(np.count_nonzero(coefficient_zeros))
+        components[component_zeros] = fill * rng.random(np.count_nonzero(component_zeros))
+    return coefficients, components
 
 
-def sparse_opt(b: np.ndarray, k: float, epsilon: float = 1e-10) -> np.ndarray:
-    """
-    L1/L2-constrained non-negative projection.
+def rescale_components_preserving_product(
+    coefficients: np.ndarray,
+    components: np.ndarray,
+    *,
+    epsilon: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Maximum-normalize component rows without changing their product.
 
-    Solves: min ||x - b||^2  s.t. ||x||_1 = k, x >= 0.
+    A zero component is replaced by a feasible unit vector while its matching
+    coefficient column is set to zero, which also preserves the product.
 
     Parameters
     ----------
-    b : np.ndarray
-        Input vector
-    k : float
-        Sparsity parameter (target L1 norm)
-    epsilon : float
-        Numerical stability constant
+    coefficients, components : np.ndarray
+        NMF factors ``W`` and ``H``.
+    epsilon : float, default=1e-12
+        Threshold below which a component is treated as zero.
 
     Returns
     -------
-    np.ndarray
-        Optimized sparse vector
+    coefficients, components : tuple of np.ndarray
+        New arrays satisfying ``W_new @ H_new == W @ H`` up to rounding.
     """
-    if k <= 0:
-        return b
+    weights = np.asarray(coefficients, dtype=float).copy()
+    basis = np.asarray(components, dtype=float).copy()
+    if weights.ndim != 2 or basis.ndim != 2 or weights.shape[1] != basis.shape[0]:
+        raise ValueError("coefficient and component shapes are incompatible")
+    maxima = basis.max(axis=1)
+    active = maxima > epsilon
+    basis[active] /= maxima[active, None]
+    weights[:, active] *= maxima[active]
+    inactive = ~active
+    if inactive.any():
+        basis[inactive] = 0.0
+        basis[inactive, 0] = 1.0
+        weights[:, inactive] = 0.0
+    return weights, basis
 
-    permutation = np.argsort(b)[::-1]
-    a = b[permutation]
-    m = len(b)
-    x = np.zeros(m, dtype=np.float64)
-    y = np.zeros_like(x)
 
-    bot = np.int64(np.ceil(k * k))
-    if bot > m or k == 1:
-        y[permutation[0]] = 1
-        return y
+def project_rows_max_norm(components: torch.Tensor) -> torch.Tensor:
+    """Project rows onto ``{h >= 0 : max(h) = 1}`` in Euclidean distance.
 
-    a_squared = a ** 2
-    cumsum_a_squared = np.cumsum(a_squared)
-    cumsum_a = np.cumsum(a)
+    The target set is the union of the faces of the unit cube. Projection onto
+    a face clips all coordinates to ``[0, 1]`` and pins that face's coordinate
+    to one. A face indexed by an original row maximum is always optimal.
 
-    P = np.arange(1, m + 1, dtype=np.float64)
+    Parameters
+    ----------
+    components : torch.Tensor
+        Matrix whose rows may have arbitrary signs and scales.
 
-    numerator = P * cumsum_a_squared - cumsum_a ** 2
-    denominator = P - k ** 2
-    valid_mask = (denominator > 0) & (numerator > 0)
+    Returns
+    -------
+    torch.Tensor
+        Projected matrix; the input is not modified.
+    """
+    if components.ndim != 2 or components.shape[1] == 0:
+        raise ValueError("components must be a non-empty two-dimensional matrix")
+    maxima = torch.argmax(components, dim=1, keepdim=True)
+    return components.clamp(min=0.0, max=1.0).scatter(1, maxima, 1.0)
 
-    lambda_values = np.zeros_like(P) + epsilon
-    mu_values = np.zeros_like(P) + epsilon
-    lambda_values[valid_mask] = -np.sqrt(numerator[valid_mask] / denominator[valid_mask])
-    mu_values[valid_mask] = (
-        -cumsum_a[valid_mask] / P[valid_mask]
-        - k * lambda_values[valid_mask] / P[valid_mask]
+
+def scale_rows_max_norm(
+    components: torch.Tensor,
+    epsilon: float = 1e-10,
+) -> torch.Tensor:
+    """Divide non-negative rows by their maxima.
+
+    This maps scaling orbits to the unit-maximum set but is not a Euclidean
+    projection and maps zero rows to zero. Use
+    :func:`project_rows_max_norm` for projected optimization.
+
+    Parameters
+    ----------
+    components : torch.Tensor
+        Non-negative component matrix.
+    epsilon : float, default=1e-10
+        Denominator floor.
+
+    Returns
+    -------
+    torch.Tensor
+        Row-rescaled matrix.
+    """
+    if components.ndim != 2:
+        raise ValueError("components must be two-dimensional")
+    maxima = components.max(dim=1, keepdim=True).values
+    return torch.where(maxima > epsilon, components / maxima, torch.zeros_like(components))
+
+
+def solve_coefficients_mu(
+    matrix: torch.Tensor,
+    components: torch.Tensor,
+    *,
+    n_iterations: int = 300,
+    epsilon: float = 1e-10,
+) -> torch.Tensor:
+    """Solve non-negative coefficients for a fixed basis by batched MU.
+
+    Parameters
+    ----------
+    matrix : torch.Tensor
+        Sample-by-feature data matrix.
+    components : torch.Tensor
+        Component-by-feature basis matrix.
+    n_iterations : int, default=300
+        Number of multiplicative updates.
+    epsilon : float, default=1e-10
+        Numerical denominator floor.
+
+    Returns
+    -------
+    torch.Tensor
+        Non-negative sample-by-component coefficient matrix.
+    """
+    if matrix.ndim != 2 or components.ndim != 2 or matrix.shape[1] != components.shape[1]:
+        raise ValueError("matrix and components must be feature-compatible 2-D tensors")
+    if n_iterations <= 0:
+        raise ValueError("n_iterations must be positive")
+    numerator = matrix @ components.T
+    gram = components @ components.T
+    scale = float(matrix.mean().clamp_min(epsilon).sqrt())
+    coefficients = torch.full(
+        (matrix.shape[0], components.shape[0]),
+        scale,
+        dtype=matrix.dtype,
+        device=matrix.device,
     )
-
-    p_candidates = np.arange(np.int64(np.ceil(k * k)), m + 1)
-    a_p_candidates = a[p_candidates - 1]
-    mu_p_candidates = mu_values[p_candidates - 1]
-    valid_p = np.where(a_p_candidates < -mu_p_candidates)[0]
-
-    pstar = m if len(valid_p) == 0 else p_candidates[valid_p[0]] - 1
-    lam_pstar = lambda_values[pstar - 1]
-    mu_pstar = mu_values[pstar - 1]
-
-    x[:pstar] = -(a[:pstar] + mu_pstar) / lam_pstar
-    y[permutation] = x
-
-    return y
+    for _ in range(n_iterations):
+        coefficients.mul_(numerator / (coefficients @ gram).clamp_min(epsilon))
+    return coefficients
 
 
-def sparse_opt_hoyer(x: np.ndarray, L1: float, L2: float = 1,
-                     max_iter: int = 100) -> np.ndarray:
-    """
-    Hoyer's projection onto the non-negative simplex with L1/L2 constraints.
-
-    Parameters
-    ----------
-    x : np.ndarray
-        Input vector
-    L1 : float
-        Target L1 norm
-    L2 : float
-        Target L2 norm
-    max_iter : int
-        Maximum iterations
-
-    Returns
-    -------
-    np.ndarray
-        Projected sparse non-negative vector
-    """
-    dim = len(x)
-    s = x + (L1 - np.sum(x)) / dim
-    Z = set()
-
-    for _ in range(max_iter):
-        m = np.zeros(dim)
-        for i in range(dim):
-            if i not in Z:
-                m[i] = L1 / (dim - len(Z))
-
-        sm = s - m
-        a = np.sum(sm ** 2)
-        b_val = 2 * np.dot(m, sm)
-        c = np.sum(m ** 2) - L2 ** 2
-
-        alpha = 0
-        if a != 0:
-            alpha = (-b_val + np.sqrt(b_val ** 2 - 4 * a * c)) / (2 * a)
-        s = m + alpha * sm
-
-        if np.all(s >= 0):
-            return s
-
-        for i in range(dim):
-            if s[i] < 0:
-                Z.add(i)
-                s[i] = 0
-
-        c_adj = (np.sum(s) - L1) / (dim - len(Z))
-        for i in range(dim):
-            if i not in Z:
-                s[i] -= c_adj
-
-    return np.maximum(s, 0)
-
-
-def project_rows_max_norm(V: torch.Tensor) -> torch.Tensor:
-    """
-    Euclidean projection of every row onto the maximum-normalised set.
-
-    Projects each row of *V* onto
-
-    .. math::
-        \\mathcal S = \\{v \\in \\mathbb R^d_{\\geq 0} : \\|v\\|_\\infty = 1\\},
-
-    the scale-fixed feasible set that removes the NMF row-scaling ambiguity
-    ``(W D)(D^{-1} V) = W V``.
-
-    ``S`` is the union over coordinates ``k`` of the faces
-    ``F_k = {x in [0,1]^d : x_k = 1}``.  Projecting onto ``F_k`` clips every
-    coordinate to ``[0, 1]`` and sets coordinate ``k`` to one, so
-
-    .. math::
-        \\mathrm{dist}^2(v, F_k)
-        = \\sum_i (\\mathrm{clip}(v_i) - v_i)^2 - (\\mathrm{clip}(v_k) - v_k)^2
-          + (1 - v_k)^2 .
-
-    Only the last two terms depend on ``k``, and their sum is decreasing in
-    ``v_k`` on ``(-\\infty, 1]`` and identically zero for ``v_k \\geq 1``.  The
-    optimal face is therefore always ``k = \\arg\\max_i v_i``, giving the
-    closed form used here: clip to ``[0, 1]``, then pin the argmax coordinate
-    to one.
-
-    Unlike dividing a row by its maximum, this is a genuine metric projection,
-    so it is well defined on a zero row (which maps to a vertex of the cube)
-    and needs no numerical floor.
-
-    Parameters
-    ----------
-    V : torch.Tensor
-        Basis matrix of shape (n_components, n_features). Rows may have
-        arbitrary sign and scale.
-
-    Returns
-    -------
-    torch.Tensor
-        New tensor of the same shape whose rows lie in ``S``.
-    """
-    argmax = torch.argmax(V, dim=1, keepdim=True)
-    projected = V.clamp(min=0.0, max=1.0)
-    return projected.scatter(1, argmax, 1.0)
-
-
-def scale_rows_max_norm(V: torch.Tensor, epsilon: float = 1e-10) -> torch.Tensor:
-    """
-    Rescale every non-negative row to unit maximum.
-
-    For a non-negative non-zero row this returns the canonical representative
-    ``v / \\|v\\|_\\infty`` of its scaling orbit, which lies in ``S`` without
-    distorting the row's shape. It is the legacy normalisation of
-    :meth:`~TopNMF.model.TopologicalNMF.fit` and the natural way to enter the
-    feasible set from an arbitrarily scaled initialisation, but it is not the
-    Euclidean projection onto ``S`` and is ill-conditioned near a zero row.
-
-    Parameters
-    ----------
-    V : torch.Tensor
-        Basis matrix of shape (n_components, n_features).
-    epsilon : float
-        Numerical floor added to each row maximum.
-
-    Returns
-    -------
-    torch.Tensor
-        New tensor of the same shape with unit row maxima.
-    """
-    return V / (torch.max(V, dim=1, keepdim=True).values + epsilon)
+__all__ = [
+    "initialize_nmf",
+    "project_rows_max_norm",
+    "rescale_components_preserving_product",
+    "scale_rows_max_norm",
+    "solve_coefficients_mu",
+]

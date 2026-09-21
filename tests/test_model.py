@@ -1,243 +1,214 @@
-"""Tests for the TopologicalNMF estimator."""
+"""Tests for the composable TopologicalNMF estimator."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import numpy as np
 import pytest
 import torch
 
-from TopNMF.model import TopologicalNMF
+from TopNMF import CallableRegularizer, CliqueRegularizer, OptimizationConfig, TopologicalNMF
 
 
-class _FailingComplex:
-    def __call__(self, *args: object, **kwargs: object) -> None:
-        raise AssertionError("Persistence complex should not be called")
-
-
-class _PeriodicityComplex:
-    def __call__(self, component: torch.Tensor) -> list[torch.Tensor]:
-        score = component.reshape(-1)[0]
-        persistence = score * (3.0 ** 0.5)
-        empty = torch.empty((0, 2), device=component.device)
-        diagram = torch.stack([torch.zeros_like(persistence), persistence]).reshape(1, 2)
-        return [empty, diagram]
-
-
-def test_transform_recomputes_W_for_new_X(np) -> None:
-    matrix = np.array(
+@pytest.fixture
+def matrix() -> np.ndarray:
+    return np.array(
         [
             [1.0, 0.8, 0.2, 0.1],
             [0.9, 0.7, 0.3, 0.2],
             [0.2, 0.1, 0.8, 1.0],
+            [0.1, 0.2, 0.9, 0.8],
         ],
         dtype=float,
     )
-    model = TopologicalNMF(n_components=2, random_state=0, use_embedding=False)
-    model.fit(
-        matrix,
-        n_iterations=50,
-        lambda_top=0.0,
-        init_method="random",
-        scheduler_cls=None,
-        verbose=False,
+
+
+def _settings(max_iter: int = 40) -> OptimizationConfig:
+    return OptimizationConfig(max_iter=max_iter, patience=0, learning_rate=0.02)
+
+
+def test_fit_has_sklearn_oriented_outputs(matrix: np.ndarray) -> None:
+    model = TopologicalNMF(2, optimization=_settings(), random_state=0)
+    coefficients = model.fit_transform(matrix)
+
+    assert coefficients.shape == (matrix.shape[0], 2)
+    assert model.components_.shape == (2, matrix.shape[1])
+    assert np.all(coefficients >= 0)
+    assert np.all(model.components_ >= 0)
+    assert np.allclose(model.components_.max(axis=1), 1.0)
+    assert model.reconstruction_err_ is not None
+    assert model.n_iter_ == 40
+    assert set(model.history_) == {"objective", "reconstruction"}
+
+
+def test_fit_is_deterministic_without_touching_global_rng(matrix: np.ndarray) -> None:
+    np.random.seed(123)
+    expected_next = np.random.random()
+    np.random.seed(123)
+
+    left = TopologicalNMF(2, optimization=_settings(), random_state=7).fit(matrix)
+    observed_next = np.random.random()
+    right = TopologicalNMF(2, optimization=_settings(), random_state=7).fit(matrix)
+
+    assert observed_next == pytest.approx(expected_next)
+    np.testing.assert_array_equal(left.components_, right.components_)
+    np.testing.assert_array_equal(left.coefficients_, right.coefficients_)
+
+
+def test_custom_regularizer_is_only_computed_when_active(matrix: np.ndarray) -> None:
+    calls: list[int] = []
+
+    def penalty(coefficients: torch.Tensor, components: torch.Tensor) -> torch.Tensor:
+        calls.append(1)
+        return components.mean() + 0.0 * coefficients.mean()
+
+    regularizer = CallableRegularizer(
+        penalty,
+        weight=0.5,
+        name="custom",
+        start_iteration=3,
     )
+    model = TopologicalNMF(
+        2,
+        regularizers=[regularizer],
+        optimization=_settings(max_iter=8),
+        random_state=0,
+    ).fit(matrix)
 
-    new_X = matrix[:2]
-    W = model.transform(new_X)
-    assert W.shape == (2, 2)
-    assert np.all(W >= 0)
-    assert np.isfinite(W).all()
+    # Iterations 3..7 plus the closing evaluation of the final iterate.
+    assert len(calls) == 6
+    assert len(model.history_["custom"]) == 9
+    assert model.history_["custom"][:3] == [0.0, 0.0, 0.0]
+    assert all(value > 0 for value in model.history_["custom"][3:])
 
-    with pytest.raises(ValueError):
+
+def test_transform_uses_new_data_and_is_deterministic(matrix: np.ndarray) -> None:
+    model = TopologicalNMF(2, optimization=_settings(), random_state=0).fit(matrix)
+    transformed = model.transform(matrix[:2], n_iterations=50)
+
+    assert transformed.shape == (2, 2)
+    assert np.isfinite(transformed).all()
+    assert np.all(transformed >= 0)
+    np.testing.assert_array_equal(transformed, model.transform(matrix[:2], n_iterations=50))
+    with pytest.raises(ValueError, match="features"):
         model.transform(np.zeros((2, 99)))
 
 
-def test_fit_skips_periodicity_none_components(np) -> None:
-    matrix = np.array(
-        [
-            [1.0, 0.8, 0.2, 0.1],
-            [0.9, 0.7, 0.3, 0.2],
-            [0.2, 0.1, 0.8, 1.0],
-        ],
-        dtype=float,
+@pytest.mark.parametrize(
+    "bad",
+    [
+        np.array([1.0, 2.0]),
+        np.array([[1.0, -1.0]]),
+        np.array([[1.0, np.nan]]),
+        np.empty((0, 2)),
+    ],
+)
+def test_fit_rejects_invalid_data(bad: np.ndarray) -> None:
+    with pytest.raises(ValueError):
+        TopologicalNMF(1, optimization=_settings(max_iter=1)).fit(bad)
+
+
+def test_initial_factor_scaling_preserves_reconstruction(matrix: np.ndarray) -> None:
+    coefficients = np.array([[1.0, 2.0]] * len(matrix))
+    components = np.array([[2.0, 4.0, 1.0, 0.0], [3.0, 1.0, 0.0, 2.0]])
+    config = OptimizationConfig(max_iter=1, patience=0, learning_rate=1e-12)
+    model = TopologicalNMF(2, optimization=config)
+    scaled_w, scaled_h = model._initialize(matrix, (coefficients, components))
+
+    np.testing.assert_allclose(scaled_w @ scaled_h, coefficients @ components)
+    np.testing.assert_allclose(scaled_h.max(axis=1), np.ones(2))
+
+
+def test_nonnegative_constraint_does_not_force_unit_max(matrix: np.ndarray) -> None:
+    config = OptimizationConfig(
+        max_iter=2,
+        patience=0,
+        learning_rate=0.01,
+        basis_constraint="nonnegative",
+        init="random",
+    )
+    model = TopologicalNMF(2, optimization=config, random_state=0).fit(matrix)
+    assert np.all(model.components_ >= 0)
+    assert not np.allclose(model.components_.max(axis=1), 1.0)
+
+
+def test_zero_data_remains_finite_and_feasible() -> None:
+    matrix = np.zeros((4, 5))
+    model = TopologicalNMF(2, optimization=_settings(max_iter=3), random_state=0).fit(matrix)
+    assert np.isfinite(model.components_).all()
+    assert np.isfinite(model.coefficients_).all()
+    assert np.allclose(model.components_.max(axis=1), 1.0)
+    assert model.reconstruction_err_ == pytest.approx(0.0)
+
+
+def test_duplicate_regularizer_names_are_rejected() -> None:
+    first = CallableRegularizer(lambda w, h: h.sum(), weight=1.0, name="same")
+    second = CallableRegularizer(lambda w, h: w.sum(), weight=1.0, name="same")
+    with pytest.raises(ValueError, match="unique"):
+        TopologicalNMF(2, regularizers=[first, second])
+
+
+def test_scale_dependent_regularizer_requires_unit_max() -> None:
+    clique = CliqueRegularizer([(0, 1)], weight=1.0)
+    config = OptimizationConfig(basis_constraint="nonnegative")
+    with pytest.raises(ValueError, match="unit_max"):
+        TopologicalNMF(1, regularizers=[clique], optimization=config)
+
+
+def test_early_stopping_initializes_best_from_first_objective(matrix: np.ndarray) -> None:
+    config = OptimizationConfig(
+        max_iter=12,
+        patience=3,
+        min_iter=1,
+        tolerance=0.0,
+        learning_rate=0.01,
+    )
+    model = TopologicalNMF(2, optimization=config, random_state=0).fit(matrix)
+    assert model.n_iter_ > config.patience
+    assert np.isfinite(model.history_["objective"]).all()
+
+
+def test_early_stopping_resets_when_delayed_regularizer_activates(matrix: np.ndarray) -> None:
+    delayed = CallableRegularizer(
+        lambda coefficients, components: components.mean() + 0.0 * coefficients.mean(),
+        weight=1.0,
+        name="delayed",
+        start_iteration=3,
+    )
+    config = OptimizationConfig(
+        max_iter=10,
+        patience=2,
+        min_iter=4,
+        tolerance=1e9,
+        learning_rate=1e-3,
     )
     model = TopologicalNMF(
-        n_components=1,
+        2,
+        regularizers=[delayed],
+        optimization=config,
         random_state=0,
-        complex=_FailingComplex(),
-        use_embedding=False,
-    )
-
-    model.fit(
-        matrix,
-        n_iterations=1,
-        lambda_top=1.0,
-        target_periodicity=[None],
-        init_method="random",
-        scheduler_cls=None,
-        verbose=False,
-    )
-
-    assert model.get_components().shape == (1, matrix.shape[1])
+    ).fit(matrix)
+    assert model.n_iter_ == 6
 
 
-def test_periodicity_targets_match_components_by_sorted_rank() -> None:
-    model = TopologicalNMF(
-        n_components=2,
-        complex=_PeriodicityComplex(),
-        use_embedding=False,
-    )
-    model.V = torch.tensor([[0.2], [0.8]], dtype=torch.float, requires_grad=True)
+def test_keep_best_returns_the_lowest_scored_iterate(matrix: np.ndarray) -> None:
+    """A rising objective must not be handed back as the fitted factorisation."""
+    settings = _settings(max_iter=12)
 
-    loss_ph, _, _, _ = model._compute_component_losses(
-        epoch=0,
-        lambda_top=1.0,
-        start_epoch_topological=0,
-        ph_complex=model.complex,
-        embedder=None,
-        complex_inputs=None,
-        PH_dims=[1],
-        target_diagrams=None,
-        target_periodicity=[1.0, 0.0],
-        target_sparsity=None,
-    )
-
-    assert loss_ph.item() == pytest.approx(0.04)
-
-
-def test_ph_loss_fn_is_applied_without_target_diagrams(np) -> None:
-    """``lambda_top`` must not be a silent no-op when only ``ph_loss_fn`` is set."""
-    matrix = np.array(
-        [
-            [1.0, 0.8, 0.2, 0.1],
-            [0.9, 0.7, 0.3, 0.2],
-            [0.2, 0.1, 0.8, 1.0],
-        ],
-        dtype=float,
-    )
-    calls: list[object] = []
-
-    def counting_loss(diagrams, PH_dims, target_diagrams, device, **kwargs):
-        calls.append(target_diagrams)
-        return torch.tensor(1.5, device=device)
-
-    model = TopologicalNMF(
-        n_components=2,
+    plain = TopologicalNMF(2, optimization=settings, random_state=0).fit(matrix)
+    best = TopologicalNMF(
+        2,
+        optimization=replace(settings, keep_best=True),
         random_state=0,
-        complex=_PeriodicityComplex(),
-        ph_loss_fn=counting_loss,
-        use_embedding=False,
+    ).fit(matrix)
+
+    history = best.history_["objective"]
+    # The closing entry scores the final iterate, so history and factors agree.
+    assert len(history) == best.n_iter_ + 1
+    assert min(history) <= min(plain.history_["objective"]) + 1e-12
+
+    recorded = float(
+        np.mean(np.square(matrix - best.coefficients_ @ best.components_))
     )
-    model.fit(
-        matrix,
-        n_iterations=2,
-        lambda_top=1.0,
-        init_method="random",
-        scheduler_cls=None,
-        verbose=False,
-    )
-
-    assert calls, "ph_loss_fn was never called"
-    assert all(target is None for target in calls)
-    assert model.get_losses()["PH"] == pytest.approx([1.5, 1.5])
-
-
-def test_no_topological_loss_without_ph_loss_fn_or_periodicity(np) -> None:
-    matrix = np.array([[1.0, 0.8, 0.2], [0.2, 0.1, 0.9]], dtype=float)
-    model = TopologicalNMF(
-        n_components=2,
-        random_state=0,
-        complex=_FailingComplex(),
-        use_embedding=False,
-    )
-    model.fit(
-        matrix,
-        n_iterations=2,
-        lambda_top=1.0,
-        init_method="random",
-        scheduler_cls=None,
-        verbose=False,
-    )
-
-    assert model.get_losses()["PH"] == pytest.approx([0.0, 0.0])
-
-
-def test_target_diagrams_without_ph_loss_fn_raises(np) -> None:
-    matrix = np.array([[1.0, 0.8, 0.2], [0.2, 0.1, 0.9]], dtype=float)
-    model = TopologicalNMF(n_components=2, random_state=0, use_embedding=False)
-
-    with pytest.raises(ValueError, match="ph_loss_fn"):
-        model.fit(
-            matrix,
-            n_iterations=1,
-            lambda_top=1.0,
-            target_diagrams=[torch.empty((0, 2))],
-            init_method="random",
-            scheduler_cls=None,
-            verbose=False,
-        )
-
-
-def test_total_variation_uses_data_shape_for_structured_samples(np) -> None:
-    """TV on an image basis must not wrap around row boundaries."""
-    from TopNMF.losses import total_variation
-
-    # A component that is constant along rows: 2-D TV sees only column steps.
-    component = torch.tensor([1.0, 1.0, 5.0, 5.0], dtype=torch.float)
-    model = TopologicalNMF(n_components=1, data_shape=(2, 2), use_embedding=False)
-    model.V = component.reshape(1, 4).clone().requires_grad_(True)
-
-    _, _, _, loss_tv = model._compute_component_losses(
-        epoch=0,
-        lambda_top=0.0,
-        start_epoch_topological=0,
-        ph_complex=None,
-        embedder=None,
-        complex_inputs=None,
-        PH_dims=[1],
-        target_diagrams=None,
-        target_periodicity=None,
-        target_sparsity=None,
-    )
-
-    expected = total_variation(component.reshape(2, 2))
-    assert loss_tv.item() == pytest.approx(expected.item())
-    assert loss_tv.item() != pytest.approx(total_variation(component).item())
-
-
-def test_transform_is_reproducible_with_random_state(np) -> None:
-    matrix = np.array([[1.0, 0.8, 0.2], [0.2, 0.1, 0.9]], dtype=float)
-    model = TopologicalNMF(n_components=2, random_state=7, use_embedding=False)
-    model.fit(
-        matrix,
-        n_iterations=20,
-        lambda_top=0.0,
-        init_method="random",
-        scheduler_cls=None,
-        verbose=False,
-    )
-
-    assert np.allclose(model.transform(matrix), model.transform(matrix))
-
-
-def test_periodicity_none_target_is_ranked_but_not_applied() -> None:
-    model = TopologicalNMF(
-        n_components=2,
-        complex=_PeriodicityComplex(),
-        use_embedding=False,
-    )
-    model.V = torch.tensor([[0.2], [0.8]], dtype=torch.float, requires_grad=True)
-
-    loss_ph, _, _, _ = model._compute_component_losses(
-        epoch=0,
-        lambda_top=1.0,
-        start_epoch_topological=0,
-        ph_complex=model.complex,
-        embedder=None,
-        complex_inputs=None,
-        PH_dims=[1],
-        target_diagrams=None,
-        target_periodicity=[1.0, None],
-        target_sparsity=None,
-    )
-
-    assert loss_ph.item() == pytest.approx(0.02)
+    assert recorded <= min(history) + 1e-6

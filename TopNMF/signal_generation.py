@@ -143,7 +143,7 @@ def generate_signals(
 
 def generate_edge_weighted_graph(
     cliques: Tuple[Tuple[int, ...], ...] = ((1, 2, 3, 4, 5), (5, 6, 7), (6, 7, 8, 9)),
-    weights: Tuple[Tuple[float, ...], ...] = ((2, 1, 2), (1, 2, 1), (1, 1, 2)),
+    weights: Tuple[Tuple[float, ...], ...] = ((3, 1, 1), (1, 1, 3), (1, 3, 1)),
 ) -> Tuple[np.ndarray, list]:
     """
     Build edge-weight vectors from overlapping cliques with given mixing coefficients.

@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software in academic work, please cite the preprint below."
+type: software
+title: "TopNMF"
+authors:
+  - family-names: de Jong van Lier
+    given-names: Matias
+  - family-names: Kaji
+    given-names: Shizuo
+    orcid: "https://orcid.org/0000-0002-7856-6536"
+  - family-names: Kim
+    given-names: Keunsu
+license: MIT
+repository-code: "https://github.com/shizuo-kaji/TopNMF"
+preferred-citation:
+  type: generic
+  title: "Non-negative Matrix Factorisation with Topological Regularisation"
+  authors:
+    - family-names: de Jong van Lier
+      given-names: Matias
+    - family-names: Kaji
+      given-names: Shizuo
+      orcid: "https://orcid.org/0000-0002-7856-6536"
+    - family-names: Kim
+      given-names: Keunsu
+  year: 2026
+  doi: "10.48550/arXiv.2606.17531"
+  url: "https://arxiv.org/abs/2606.17531"

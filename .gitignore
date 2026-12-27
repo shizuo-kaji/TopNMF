@@ -63,5 +63,19 @@ venv.bak/
 # macOS
 .DS_Store
 
+# Local research notes, agent state and generated site output
+/research/
+/dist/
+/.claude/
+/.codex/
+/.serena/
+/AGENTS.md
+/CLAUDE.md
+/paper/
+/notebook/data/
+/notebook/output/
+/notebook/.cache/
+/notebook/graph_stacked.mp4
+
 # Logs
 *.log

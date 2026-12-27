@@ -3,6 +3,9 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -92,9 +95,24 @@ def test_disabled_fit_monitor_is_a_no_op() -> None:
 
 
 def test_enabled_fit_monitor_updates_notebook_output(monkeypatch: object) -> None:
+    import importlib.util
+    import sys
+    from types import ModuleType
+
+    plt.switch_backend("Agg")
     displayed: list[object] = []
-    monkeypatch.setattr("IPython.display.clear_output", lambda **_: None)  # type: ignore[attr-defined]
-    monkeypatch.setattr("IPython.display.display", displayed.append)  # type: ignore[attr-defined]
+    if importlib.util.find_spec("IPython") is None:
+        ipython_mod = ModuleType("IPython")
+        ipython_mod.version_info = (8, 25, 0)  # type: ignore[attr-defined]
+        display_mod = ModuleType("IPython.display")
+        display_mod.clear_output = lambda **_: None  # type: ignore[attr-defined]
+        display_mod.display = displayed.append  # type: ignore[attr-defined]
+        ipython_mod.display = display_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "IPython", ipython_mod)  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "IPython.display", display_mod)  # type: ignore[attr-defined]
+    else:
+        monkeypatch.setattr("IPython.display.clear_output", lambda **_: None)  # type: ignore[attr-defined]
+        monkeypatch.setattr("IPython.display.display", displayed.append)  # type: ignore[attr-defined]
     model = SimpleNamespace(
         history_={"objective": [1.0]},
         current_components_=np.eye(2),

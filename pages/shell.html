@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{{DESCRIPTION}}">
+  <meta name="theme-color" content="#f5f6f8">
+  <title>{{TITLE}}</title>
+  <link rel="icon" type="image/svg+xml" href="mark.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body data-page="{{PAGE}}">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="brand">
+      <a class="brand-link" href="index.html">
+        <img src="mark.svg" width="24" height="24" alt="">
+        <span>TopNMF</span>
+      </a>
+      <p>Topological regularization for NMF</p>
+    </div>
+    <div class="status" id="status" data-state="ready" hidden>
+      <span class="dot"></span><span id="status-text">Ready</span>
+    </div>
+    <nav class="links" aria-label="Main">
+      <a href="index.html">Demo</a>
+      <a href="manual.html">Manual</a>
+      <a href="experiments.html">Notebooks</a>
+      <a href="https://arxiv.org/abs/2606.17531">Paper</a>
+      <a href="{{REPO}}">GitHub</a>
+      <button class="search-button" type="button" aria-label="Search the manual" aria-haspopup="dialog">
+        Search <kbd>/</kbd>
+      </button>
+    </nav>
+  </header>
+  {{CONTENT}}
+  <footer class="footer">
+    <p>TopNMF · MIT-licensed code · <a href="https://arxiv.org/abs/2606.17531">arXiv:2606.17531</a> · <a href="{{REPO}}">source</a></p>
+  </footer>
+  <dialog class="search-panel" aria-labelledby="search-label">
+    <form method="dialog">
+      <label for="query" id="search-label">Search the manual</label>
+      <button>Close</button>
+    </form>
+    <input id="query" type="search" placeholder="Try “clique” or “masked_cv”" autocomplete="off" autofocus>
+    <div class="results"></div>
+  </dialog>
+</body>
+</html>

@@ -176,8 +176,6 @@ def weighted_total_squared_persistence(
 def persistence_sparsity(
     diagrams: Sequence[PersistenceInfo],
     dimensions: Iterable[int] = (0,),
-    *,
-    epsilon: float = 1e-12,
 ) -> torch.Tensor:
     """Return ``L1^2 / L2^2`` for all finite lifetimes.
 
@@ -187,8 +185,6 @@ def persistence_sparsity(
         Persistence information returned by a backend.
     dimensions : iterable of int, default=(0,)
         Homology dimensions to include.
-    epsilon : float, default=1e-12
-        Numerical denominator floor.
 
     Returns
     -------
@@ -201,7 +197,12 @@ def persistence_sparsity(
             return diagrams[0].diagram.new_zeros(())
         return torch.tensor(0.0)
     persistence = torch.cat(values)
-    return persistence.sum().square() / persistence.square().sum().clamp_min(epsilon)
+    # The ratio is homogeneous of degree zero. Compute it in units of the
+    # longest bar so that changing filtration units cannot erase the score.
+    longest = persistence.detach().max()
+    scaled = persistence / torch.where(longest > 0, longest, 1.0)
+    squared_norm = scaled.square().sum()
+    return scaled.sum().square() / torch.where(squared_norm > 0, squared_norm, 1.0)
 
 
 def target_persistence(

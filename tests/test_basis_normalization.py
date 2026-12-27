@@ -74,6 +74,22 @@ def test_product_preserving_rescale_handles_zero_component() -> None:
     assert (W_new @ H_new == W @ H).all()
 
 
+def test_product_preserving_rescale_keeps_small_nonzero_components() -> None:
+    weights = np.array([[1e15], [2e15]])
+    basis = np.array([[1e-15, 2e-15]])
+    new_weights, new_basis = rescale_components_preserving_product(weights, basis)
+    np.testing.assert_allclose(new_basis, [[0.5, 1.0]])
+    np.testing.assert_allclose(new_weights @ new_basis, weights @ basis)
+
+
+def test_scaling_tiny_and_zero_rows_is_feasible_and_backpropagates_finitely() -> None:
+    rows = torch.tensor([[1e-15, 2e-15], [0, 0]], dtype=torch.float64, requires_grad=True)
+    scaled = scale_rows_max_norm(rows)
+    torch.testing.assert_close(scaled, rows.new_tensor([[0.5, 1.0], [1.0, 0.0]]))
+    scaled.sum().backward()
+    assert torch.isfinite(rows.grad).all()
+
+
 def test_fit_maximum_normalises_the_basis_by_default(np) -> None:
     matrix = np.array(
         [

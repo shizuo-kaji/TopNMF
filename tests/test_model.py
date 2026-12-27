@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from TopNMF import CallableRegularizer, CliqueRegularizer, OptimizationConfig, TopologicalNMF
+from TopNMF import CallableRegularizer, CliqueRegularizer, L1Regularizer, OptimizationConfig, TopologicalNMF
 
 
 @pytest.fixture
@@ -85,12 +85,12 @@ def test_custom_regularizer_is_only_computed_when_active(matrix: np.ndarray) -> 
 
 def test_transform_uses_new_data_and_is_deterministic(matrix: np.ndarray) -> None:
     model = TopologicalNMF(2, optimization=_settings(), random_state=0).fit(matrix)
-    transformed = model.transform(matrix[:2], n_iterations=50)
+    transformed = model.transform(matrix[:2], max_iter=50)
 
     assert transformed.shape == (2, 2)
     assert np.isfinite(transformed).all()
     assert np.all(transformed >= 0)
-    np.testing.assert_array_equal(transformed, model.transform(matrix[:2], n_iterations=50))
+    np.testing.assert_array_equal(transformed, model.transform(matrix[:2], max_iter=50))
     with pytest.raises(ValueError, match="features"):
         model.transform(np.zeros((2, 99)))
 
@@ -189,7 +189,8 @@ def test_early_stopping_resets_when_delayed_regularizer_activates(matrix: np.nda
         optimization=config,
         random_state=0,
     ).fit(matrix)
-    assert model.n_iter_ == 6
+    # Two updates after the objective changes at iteration 3.
+    assert model.n_iter_ == 5
 
 
 def test_keep_best_returns_the_lowest_scored_iterate(matrix: np.ndarray) -> None:
@@ -204,11 +205,125 @@ def test_keep_best_returns_the_lowest_scored_iterate(matrix: np.ndarray) -> None
     ).fit(matrix)
 
     history = best.history_["objective"]
-    # The closing entry scores the final iterate, so history and factors agree.
+    # Histories remain chronological even when an earlier iterate is selected.
     assert len(history) == best.n_iter_ + 1
     assert min(history) <= min(plain.history_["objective"]) + 1e-12
 
     recorded = float(
         np.mean(np.square(matrix - best.coefficients_ @ best.components_))
     )
-    assert recorded <= min(history) + 1e-6
+    assert recorded == pytest.approx(history[best.selected_iteration_], abs=1e-6)
+    assert history[best.selected_iteration_] == min(history)
+
+
+def test_stopping_waits_for_scheduled_regularization() -> None:
+    data = np.ones((1, 1))
+    delayed = CallableRegularizer(
+        lambda w, h: 10.0 + (w - 2.0).square().sum(),
+        name="delayed", weight=1.0, start_iteration=4,
+    )
+    model = TopologicalNMF(
+        1, regularizers=[delayed],
+        optimization=OptimizationConfig(max_iter=8, min_iter=0, patience=2, keep_best=True),
+    ).fit(data, initial_factors=(data, data))
+
+    assert model.history_["objective"][:4] == [0.0] * 4
+    assert model.selected_iteration_ > 4
+    assert model.coefficients_[0, 0] > 1.0
+    assert model.history_["objective"][model.selected_iteration_] == min(
+        model.history_["objective"][4:]
+    )
+
+
+def test_final_score_only_includes_terms_scheduled_for_an_update() -> None:
+    def unscheduled(w: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        raise AssertionError("this term has no scheduled update")
+
+    term = CallableRegularizer(unscheduled, weight=1, name="late", start_iteration=2)
+    model = TopologicalNMF(1, regularizers=[term], optimization=_settings(max_iter=2))
+    model.fit(np.ones((2, 2)))
+    assert model.history_["late"] == [0.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-4])
+def test_early_stopping_counts_cumulative_relative_improvement(scale: float) -> None:
+    data = np.array([[scale]])
+    config = OptimizationConfig(
+        max_iter=9, min_iter=0, patience=3, tolerance=0.02,
+        optimizer_cls=torch.optim.SGD, learning_rate=0.003, dtype=torch.float64,
+    )
+    model = TopologicalNMF(1, optimization=config).fit(
+        data, initial_factors=(np.zeros((1, 1)), np.ones((1, 1)))
+    )
+    # Each update improves by 1.2%, crossing the 2% threshold every two updates.
+    assert model.n_iter_ == 9
+
+
+def test_keep_best_restores_factors_after_overshoot() -> None:
+    data = np.ones((1, 1))
+    config = OptimizationConfig(
+        max_iter=1, optimizer_cls=torch.optim.SGD, learning_rate=2.0, keep_best=True,
+    )
+    model = TopologicalNMF(1, optimization=config).fit(
+        data, initial_factors=(np.zeros((1, 1)), data)
+    )
+    assert model.history_["objective"] == [1.0, 9.0]
+    assert model.n_iter_ == 1
+    assert model.selected_iteration_ == 0
+    assert model.reconstruction_err_ == 1.0
+
+
+def test_clip_initialization_preserves_feasible_rows() -> None:
+    weights = np.array([[2.0, 3.0, 4.0]])
+    basis = np.array([[0.0, 0.0], [0.5, 0.2], [2.0, 4.0]])
+    model = TopologicalNMF(3, optimization=OptimizationConfig(basis_constraint="clip"))
+    w, h = model._initialize(weights @ basis, (weights, basis))
+    np.testing.assert_array_equal(w @ h, weights @ basis)
+    np.testing.assert_array_equal(h, [[0, 0], [0.5, 0.2], [0.5, 1]])
+    np.testing.assert_array_equal(w, [[2, 3, 16]])
+
+
+@pytest.mark.parametrize("name", ["reconstruction", "objective"])
+def test_regularizer_cannot_overwrite_reported_metrics(name: str) -> None:
+    term = CallableRegularizer(lambda w, h: h.sum(), weight=1, name=name)
+    with pytest.raises(ValueError, match="reserved"):
+        TopologicalNMF(1, regularizers=[term])
+
+
+def test_nonfinite_closing_objective_is_rejected() -> None:
+    term = CallableRegularizer(lambda w, h: w.sqrt().sum(), weight=1, name="root")
+    data = np.ones((1, 1))
+    with pytest.raises(FloatingPointError, match="iteration 1"):
+        TopologicalNMF(1, regularizers=[term], optimization=_settings(max_iter=1)).fit(
+            data, initial_factors=(np.zeros((1, 1)), data)
+        )
+
+
+def test_scaled_gradient_is_invariant_to_rescaling_the_entire_objective(matrix: np.ndarray) -> None:
+    config = OptimizationConfig(solver="scaled_gradient", max_iter=15, patience=0, dtype=torch.float64)
+    fits = []
+    for reduction, scale in (("mean_squared", 1), ("squared_frobenius", matrix.size)):
+        terms = [
+            L1Regularizer(factor="coefficients", weight=0.02 * scale),
+            L1Regularizer(factor="components", weight=0.03 * scale, start_iteration=3),
+        ]
+        model = TopologicalNMF(
+            2, regularizers=terms, optimization=replace(config, reconstruction=reduction), random_state=3,
+        ).fit(matrix)
+        fits.append(model)
+    mean, summed = fits
+    np.testing.assert_allclose(mean.components_, summed.components_, atol=1e-13)
+    np.testing.assert_allclose(mean.coefficients_, summed.coefficients_, atol=1e-13)
+    np.testing.assert_allclose(np.array(mean.history_["objective"]) * matrix.size, summed.history_["objective"])
+    assert mean.history_["l1_components"][:3] == [0.0] * 3
+
+
+def test_bfloat16_scaled_gradient_exposes_numpy_factors_during_and_after_fit() -> None:
+    data = np.ones((2, 2))
+    config = OptimizationConfig(solver="scaled_gradient", dtype=torch.bfloat16, max_iter=2)
+
+    def snapshot(iteration: int, estimator: TopologicalNMF, metrics: dict[str, float]) -> None:
+        assert estimator.current_components_.dtype == np.float32
+
+    fitted = TopologicalNMF(1, optimization=config).fit(data, callback=snapshot)
+    np.testing.assert_array_equal(fitted.inverse_transform(), data)

@@ -12,6 +12,7 @@ authors:
     given-names: Keunsu
 license: MIT
 repository-code: "https://github.com/shizuo-kaji/TopNMF"
+url: "https://shizuo-kaji.github.io/TopNMF/"
 preferred-citation:
   type: generic
   title: "Non-negative Matrix Factorisation with Topological Regularisation"

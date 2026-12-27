@@ -9,6 +9,7 @@ from TopNMF import (
     BenchmarkSuite,
     CallableAdapter,
     FixedBasisAdapter,
+    L1Regularizer,
     LeidenAdapter,
     OptimizationConfig,
     SklearnNMFAdapter,
@@ -83,6 +84,28 @@ def test_topnmf_adapter_forwards_seeded_callback() -> None:
     adapter.fit(matrix, random_state=7)
 
     assert observed == [(7, 0), (7, 1), (7, 2)]
+
+
+def test_nnls_benchmark_retains_selected_training_objective() -> None:
+    train = np.array([[1.0, 0.2], [0.3, 0.8]])
+
+    def model(seed: int) -> TopologicalNMF:
+        return TopologicalNMF(
+            1, random_state=seed, regularizers=[L1Regularizer(weight=0.2, name="l1")],
+            optimization=OptimizationConfig(init="random", max_iter=5, learning_rate=2, keep_best=True),
+        )
+
+    fitted = model(7).fit(train)
+    result, = BenchmarkSuite([TopNMFAdapter(model)], seeds=[7]).run_detailed(
+        train, evaluation_matrix=np.zeros((1, 2)),
+    )
+    metadata = result.factorization.metadata
+    assert result.record.metrics["rmse"] == 0.0
+    assert metadata["training_rmse"] == pytest.approx(fitted.reconstruction_err_)
+    assert metadata["selected_iteration"] == fitted.selected_iteration_
+    assert metadata["fit_metrics"] == {
+        key: values[fitted.selected_iteration_] for key, values in fitted.history_.items()
+    }
 
 
 def test_callable_adapter_supports_notebook_specific_baselines() -> None:

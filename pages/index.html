@@ -1,0 +1,136 @@
+<nav class="tabs" role="tablist" aria-label="Examples">
+  <button role="tab" data-tab="characters" aria-controls="tab-characters" aria-selected="true">Character decomposition</button>
+  <button role="tab" data-tab="inpainting" aria-controls="tab-inpainting" aria-selected="false">Incomplete shapes</button>
+  <button role="tab" data-tab="graphs" aria-controls="tab-graphs" aria-selected="false">Graph cliques</button>
+  <button role="tab" data-tab="signals" aria-controls="tab-signals" aria-selected="false">Periodic signals</button>
+  <button role="tab" data-tab="about" aria-controls="tab-about" aria-selected="false">About</button>
+</nav>
+
+<main id="main">
+  <section class="tab" id="tab-characters" role="tabpanel" aria-label="Character decomposition">
+    <p class="intro">
+      Six Hangul syllables decompose exactly into five consonant and vowel components (jamo).
+      Without topological regularization, NMF splits strokes into disconnected fragments with similar reconstruction error.
+      Penalizing finite superlevel <em>H</em><sub>0</sub> squared persistence drives each learned basis row toward a single connected component.
+      Watch both factorizations evolve side by side from the same initialization.
+    </p>
+    <div class="layout">
+      <aside class="controls" id="characters-controls"></aside>
+      <div class="views" id="characters-views"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-inpainting" role="tabpanel" aria-label="Incomplete shapes" hidden>
+    <p class="intro">
+      Four 20 × 20 basis images—two rings with (β₀, β₁) = (1, 1) and two discs with (1, 0)—are observed with permanently unobserved pixels.
+      Because the masked reconstruction loss has zero gradient there, unobserved values depend on initialization and regularization.
+      <strong>Drag on the detector mask to paint or erase unobserved pixels</strong>; the run restarts when you release the pointer to show TopNMF and TV-NMF adapting from identical starting factors.
+    </p>
+    <div class="layout">
+      <aside class="controls" id="inpainting-controls"></aside>
+      <div class="views" id="inpainting-views"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-graphs" role="tabpanel" aria-label="Graph cliques" hidden>
+    <p class="intro">
+      Three edge-weighted graphs on 9 vertices mix overlapping cliques {1, 2, 3, 4, 5}, {5, 6, 7}, and {6, 7, 8, 9}.
+      Multiple non-negative factorizations fit the mixtures with near-zero error.
+      <code>CliqueRegularizer</code> maximizes <em>CP</em><sub>α</sub> via a Kruskal maximum spanning tree (blue edges = tree, orange edges = cycle).
+      Adjust λ mid-run to observe exact separation at moderate weights and clique merging at excessive weights.
+    </p>
+    <div class="layout">
+      <aside class="controls" id="graphs-controls"></aside>
+      <div class="views" id="graphs-views"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-signals" role="tabpanel" aria-label="Periodic signals" hidden>
+    <p class="intro">
+      A sliding-window delay embedding maps a periodic waveform to a closed loop in ℝ<sup>5</sup>.
+      <code>PeriodicityRegularizer</code> matches the sorted <em>H</em><sub>1</sub> lifetimes divided by √3 (PerS) to the target multiset (1, 1, 0).
+      Select any component to watch its waveform and 2D PCA projection of the 5D delay cloud evolve during optimization.
+    </p>
+    <div class="layout">
+      <aside class="controls" id="signals-controls"></aside>
+      <div class="views" id="signals-views"></div>
+    </div>
+  </section>
+
+  <section class="tab about" id="tab-about" role="tabpanel" aria-label="About" hidden>
+    <div class="prose">
+      <h2>What this page shows</h2>
+      <p>
+        For a non-negative sample-by-feature matrix <var>X</var>, TopNMF minimizes
+        <code>MSE(X, W @ H) + sum(λ_m * R_m(W, H))</code> subject to <var>W</var> ≥ 0,
+        <var>H</var> ≥ 0, and by default <code>max(H[j]) = 1</code> on each basis row.
+        Every interactive tab runs two synchronized Adam factorizations in your browser starting from
+        identical initial factors (<var>W</var><sup>(0)</sup>, <var>H</var><sup>(0)</sup>)—TopNMF with
+        topological regularization alongside a baseline without it—inside a Web Worker using
+        exact <code>Float64Array</code> arithmetic.
+      </p>
+
+      <h3>Topological terms computed live</h3>
+      <ul>
+        <li>
+          <strong>Cubical superlevel persistence (<em>H</em><sub>0</sub>, <em>H</em><sub>1</sub>):</strong>
+          Uses descending union-find for finite <em>H</em><sub>0</sub> pairs and ascending Alexander-dual
+          union-find with an exterior node for finite <em>H</em><sub>1</sub> pairs, matching both the
+          V-construction (4-neighbor foreground) and T-construction (8-neighbor foreground) of
+          <a href="https://shizuo-kaji.github.io/CubicalRipser/">CubicalRipser</a>.
+          Circle (○) and square (□) markers locate the creator and destroyer pixels of the leading pair.
+        </li>
+        <li>
+          <strong>Clique-promoting score (<em>CP</em><sub>α</sub>):</strong>
+          Evaluates <code>sum_{e in T} (1 - w_e)^2 + α * sum_{e not in T} w_e^2</code> from a
+          stable-sorted Kruskal maximum spanning tree <var>T</var>. Minimizing <code>-CP_α</code> favors
+          components whose weight concentrates on dense cliques. Because an all-ones row maximizes
+          <em>CP</em><sub>1</sub> globally, excessive penalty weights merge distinct cliques.
+        </li>
+        <li>
+          <strong>Sliding-window periodicity (PerS):</strong>
+          Applies midrange scaling, delay embedding, centering, and L2 normalization, then computes
+          the longest finite Vietoris–Rips <em>H</em><sub>1</sub> lifetime via 𝔽<sub>2</sub> flag-complex
+          column reduction with analytical backpropagation to the waveform. To keep interaction
+          responsive, the browser solver reuses a Rips pairing for up to 6 optimization steps while
+          normalized window displacements stay within <code>5e-3</code>.
+        </li>
+      </ul>
+
+      <h3>How this relates to the Python package</h3>
+      <p>
+        The browser solver runs subgradients on small matrices so every iteration is visible
+        at interactive speed without installing Python or PyTorch. It uses a single Adam step
+        size for both factors and JavaScript's Mulberry32 PRNG. For large datasets, additional
+        solvers (<code>scaled_gradient</code>, <code>variable_projection</code>), data-scaled
+        step sizes, and automatic hyperparameter selection (<code>fit_auto</code>,
+        <code>select_n_components</code>), use the Python library described in the
+        <a href="manual.html">manual</a>.
+      </p>
+
+      <h3>Source and citation</h3>
+      <p>
+        Accompanies Matias de Jong van Lier, Shizuo Kaji, and Keunsu Kim,
+        <em>Non-negative Matrix Factorisation with Topological Regularisation</em>
+        (<a href="https://arxiv.org/abs/2606.17531">arXiv:2606.17531</a>, 2026).
+        Hangul glyphs are rendered from <code>NanumGothicCoding-Regular.ttf</code>.
+        No data you paint or configure on this page leaves your browser.
+      </p>
+
+      <h3>Manual chapters</h3>
+      <ul>
+        <li><a href="model.html">Model and objective</a></li>
+        <li><a href="persistence.html">Persistence on grids</a></li>
+        <li><a href="periodicity.html">Periodicity in signals</a></li>
+        <li><a href="graphs.html">Graphs and cliques</a></li>
+        <li><a href="optimization.html">Optimization</a></li>
+        <li><a href="selection.html">Automatic selection</a></li>
+        <li><a href="evaluation.html">Evaluation and benchmarks</a></li>
+        <li><a href="experiments.html">Notebooks and videos</a></li>
+      </ul>
+    </div>
+  </section>
+</main>
+<script id="site-data" type="application/json">{{SITE_DATA}}</script>
+<script defer src="solver.js"></script>
+<script defer src="app.js"></script>

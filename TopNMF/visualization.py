@@ -13,6 +13,7 @@ import numpy as np
 
 from .model import TopologicalNMF
 from .persistence import PersistenceInfo
+from .video import FitVideoRecorder
 
 
 def plot_components(
@@ -350,6 +351,7 @@ plot_loss = plot_history
 
 __all__ = [
     "FitMonitor",
+    "FitVideoRecorder",
     "plot_components",
     "plot_graph_components",
     "plot_history",

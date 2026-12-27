@@ -59,7 +59,10 @@ class TopNMFAdapter:
         Returns
         -------
         Factorization
-            Common-orientation factors.
+            Common-orientation factors. Metadata retains ``training_rmse``,
+            ``selected_iteration`` and the corresponding ``fit_metrics``
+            (objective, reconstruction and unweighted penalties) before any
+            benchmark rescaling or coefficient refit.
         """
         model = self.factory(random_state)
         callback = (
@@ -68,10 +71,17 @@ class TopNMFAdapter:
             else self.callback_factory(random_state)
         )
         coefficients = model.fit_transform(matrix, callback=callback)
+        selected = model.selected_iteration_
+        assert selected is not None
         return Factorization(
             coefficients=coefficients,
             components=model.get_components(),
             n_iter=model.n_iter_,
+            metadata={
+                "selected_iteration": selected,
+                "training_rmse": model.reconstruction_err_,
+                "fit_metrics": {key: values[selected] for key, values in model.history_.items()},
+            },
         )
 
 

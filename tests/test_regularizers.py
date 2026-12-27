@@ -16,9 +16,11 @@ from TopNMF.regularizers import (
     PersistenceRegularizer,
     TotalVariationRegularizer,
 )
+from TopNMF.utils import center_point_cloud, center_point_cloud_torch, sparsity_score
 
 
-def test_graph_laplacian_regularizer_feature_energy() -> None:
+@pytest.mark.parametrize("weight_scale", [1e-20, 1.0, 1e200])
+def test_graph_laplacian_regularizer_feature_energy(weight_scale: float) -> None:
     adjacency = np.array(
         [
             [0.0, 1.0, 0.0],
@@ -26,7 +28,7 @@ def test_graph_laplacian_regularizer_feature_energy() -> None:
             [0.0, 2.0, 0.0],
         ]
     )
-    regularizer = GraphLaplacianRegularizer(adjacency, weight=1.0)
+    regularizer = GraphLaplacianRegularizer(adjacency * weight_scale, weight=1.0)
     coefficients = torch.ones((2, 1))
     components = torch.tensor([[0.0, 1.0, 3.0]])
 
@@ -87,6 +89,7 @@ def test_periodicity_assignment_is_permutation_invariant() -> None:
     penalty = PeriodicityRegularizer(
         [1.0, 0.0],
         FakeSlidingWindow(),
+        method="persistence",
         weight=2.0,
         reduction="sum",
     )
@@ -122,6 +125,29 @@ def test_hoyer_regularizer_has_zero_penalty_at_sparse_target() -> None:
 
 
 def test_hoyer_regularizer_treats_dead_component_as_not_sparse() -> None:
-    regularizer = HoyerRegularizer(0.0, weight=1.0)
-    value = regularizer.penalty(torch.ones((1, 1)), torch.zeros((1, 4)))
-    assert float(value) == pytest.approx(0.0, abs=1e-7)
+    regularizer = HoyerRegularizer(0.5, weight=1.0)
+    rows = torch.tensor([[0.0, 0.0, 0.0], [0.25, 0.5, 0.75]], requires_grad=True)
+    value = regularizer.penalty(torch.ones((1, 2)), rows)
+    score = sparsity_score(rows[0])
+    assert float(score.detach()) == 0.0
+    expected = (0.25 + (sparsity_score(rows[1]) - 0.5).square()) / 2
+    torch.testing.assert_close(value, expected)
+    (value + score).backward()
+    torch.testing.assert_close(rows.grad[0], torch.zeros(3))
+    assert torch.isfinite(rows.grad[1]).all()
+    assert rows.grad[1].abs().sum() > 0
+
+
+def test_constant_and_subthreshold_delay_windows_have_zero_value_and_gradient() -> None:
+    windows = torch.full((3, 30), 0.1, dtype=torch.float32)
+    windows[1, 0] += 1e-6
+    windows[2, 0] = 0.9
+    windows.requires_grad_()
+    normalized = center_point_cloud_torch(windows, eps=1e-5)
+    reference = center_point_cloud(windows.detach().numpy(), eps=1e-5)
+    np.testing.assert_allclose(normalized.detach().numpy(), reference, atol=1e-6)
+    torch.testing.assert_close(normalized[:2], torch.zeros_like(normalized[:2]))
+    torch.testing.assert_close(normalized[2].norm(), torch.tensor(1.0))
+    normalized[:, 1].sum().backward()
+    torch.testing.assert_close(windows.grad[:2], torch.zeros_like(windows[:2]))
+    assert torch.isfinite(windows.grad).all()

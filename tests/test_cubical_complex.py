@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import pytest
+import torch
+
+from TopNMF.losses import total_squared_persistence
+from TopNMF.persistence import CubicalComplex
 
 
 def _load_module():
@@ -104,3 +108,16 @@ def test_cubical_complex_superlevel_diagram_values_use_original_tensor():
             continue
         assert float(info.diagram.min()) >= x_min - 1e-12
         assert float(info.diagram.max()) <= x_max + 1e-12
+
+
+@pytest.mark.parametrize("mode", ["T", "V"])
+@pytest.mark.parametrize("superlevel", [False, True])
+def test_essential_bar_reaches_filtration_endpoint(mode: str, superlevel: bool) -> None:
+    values = torch.tensor([0.25, 1.0, 0.5], dtype=torch.float64, requires_grad=True)
+    h0, = CubicalComplex(mode=mode, superlevel=superlevel)(values)
+    expected = [1.0, 0.25] if superlevel else [0.25, 1.0]
+    torch.testing.assert_close(h0.diagram[h0.essential], values.new_tensor([expected]))
+    full = total_squared_persistence([h0], include_essential=True)
+    finite = total_squared_persistence([h0])
+    (full - finite).backward()
+    torch.testing.assert_close(values.grad, values.new_tensor([-1.5, 1.5, 0.0]))

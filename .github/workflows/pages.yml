@@ -1,0 +1,65 @@
+name: Build and publish GitHub Pages
+
+on:
+  pull_request:
+    paths:
+      - "README.md"
+      - "CITATION.cff"
+      - "docs/**"
+      - "pages/**"
+      - ".github/workflows/pages.yml"
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "CITATION.cff"
+      - "docs/**"
+      - "pages/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Check JavaScript syntax
+        run: |
+          for f in pages/*.js; do
+            node --check "$f" || exit 1
+          done
+      - name: Build site and verify links
+        run: |
+          python -m pip install -r pages/requirements.txt
+          python -X utf8 pages/build.py
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'shizuo-kaji/TopNMF'
+        with:
+          path: dist/pages
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'shizuo-kaji/TopNMF'
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish static site
+        id: deployment
+        uses: actions/deploy-pages@v4

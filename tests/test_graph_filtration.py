@@ -9,6 +9,8 @@ import pytest
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
+import torch
+
 from TopNMF.losses import total_squared_persistence
 from TopNMF.persistence.graph import GraphFiltrationPH
 from TopNMF.regularizers import CliqueRegularizer, GraphFiltration, PersistenceRegularizer
@@ -70,6 +72,9 @@ def test_prepare_inputs_rejects_malformed_edges_and_weights(torch):
     with pytest.raises(ValueError, match="self-loops"):
         model._prepare_inputs(all_edges=[(0, 0)], edge_weight=torch.tensor([0.3]))
 
+    with pytest.raises(ValueError, match="vertex indices"):
+        model._prepare_inputs(all_edges=[(-1, 0)], edge_weight=torch.tensor([0.3]))
+
     with pytest.raises(ValueError, match="non-negative"):
         model._prepare_inputs(
             all_edges=[(0, 1)],
@@ -117,6 +122,27 @@ def test_num_nodes_covers_isolated_vertices(torch):
 
     with pytest.raises(ValueError, match="does not cover endpoint"):
         GraphFiltrationPH(num_nodes=1)(edges, weights)
+
+
+@pytest.mark.parametrize("superlevel", [False, True])
+def test_data_dependent_endpoints_match_finite_difference_gradients(superlevel: bool) -> None:
+    weights = torch.tensor([1.5, 2.0], dtype=torch.float64, requires_grad=True)
+    graph = GraphFiltrationPH(max_dim=0, superlevel=superlevel)
+
+    def score(values: torch.Tensor) -> torch.Tensor:
+        diagrams = graph([(0, 1), (1, 2)], values)
+        return total_squared_persistence(diagrams, include_essential=True)
+
+    assert torch.autograd.gradcheck(score, (weights,))
+
+
+@pytest.mark.parametrize("superlevel", [False, True])
+def test_truncation_must_cover_the_edge_filtration(superlevel: bool) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        GraphFiltrationPH(truncation=float("inf"))
+    graph = GraphFiltrationPH(superlevel=superlevel, truncation=0.5)
+    with pytest.raises(ValueError, match="last edge weight"):
+        graph([(0, 1), (1, 2)], torch.tensor([0.25, 0.75]))
 
 
 def test_superlevel_diagram_matches_the_manuscript_convention(torch):

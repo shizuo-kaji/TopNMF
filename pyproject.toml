@@ -44,7 +44,16 @@ dependencies = [
   "networkx>=2.8",
 ]
 
+[project.urls]
+Homepage = "https://github.com/shizuo-kaji/TopNMF"
+Documentation = "https://shizuo-kaji.github.io/TopNMF/manual.html"
+Demo = "https://shizuo-kaji.github.io/TopNMF/"
+Issues = "https://github.com/shizuo-kaji/TopNMF/issues"
+
 [project.optional-dependencies]
+video = [
+  "imageio-ffmpeg>=0.4.9",
+]
 dev = [
   "pytest>=7.0",
   "pytest-cov>=4.0",
@@ -70,8 +79,9 @@ addopts = "-v --tb=short"
 
 [tool.hatch.build]
 exclude = [
-  "/old",
-  "/notes",
+  "/research",
+  "/pages",
+  "/docs",
   "/notebook",
   "/.ipynb_checkpoints"
 ]
@@ -80,4 +90,4 @@ exclude = [
 packages = ["TopNMF"]
 
 [tool.hatch.build.targets.sdist]
-include = ["TopNMF", "README.md"]
+include = ["TopNMF", "README.md", "LICENSE"]

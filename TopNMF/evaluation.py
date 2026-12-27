@@ -9,15 +9,16 @@ from scipy.optimize import linear_sum_assignment, nnls
 from sklearn.metrics import average_precision_score
 import torch
 
+from .optim import _restore_coefficient_scale
 from .regularizers import CliqueRegularizer
-from .utils import compute_periodicity_score
+from .periodicity import periodicity_scores
 
 
 def normalize_rows(
     matrix: np.ndarray,
     *,
     norm: Literal["max", "l2"] = "max",
-    epsilon: float = 1e-12,
+    epsilon: float = 0.0,
 ) -> np.ndarray:
     """Normalize matrix rows with a safe zero-row convention.
 
@@ -27,8 +28,8 @@ def normalize_rows(
         Matrix whose first axis indexes rows.
     norm : {"max", "l2"}, default="max"
         Row scale to use.
-    epsilon : float, default=1e-12
-        Rows below this scale are left at zero.
+    epsilon : float, default=0
+        Rows with scale at or below this threshold are set to zero.
 
     Returns
     -------
@@ -38,16 +39,31 @@ def normalize_rows(
     values = np.asarray(matrix, dtype=float)
     if values.ndim != 2:
         raise ValueError("matrix must be two-dimensional")
+    if epsilon < 0 or not np.isfinite(epsilon):
+        raise ValueError("epsilon must be finite and non-negative")
     if norm == "max":
         scales = values.max(axis=1, keepdims=True)
     elif norm == "l2":
-        scales = np.linalg.norm(values, axis=1, keepdims=True)
+        # Normalize the magnitude before squaring to avoid under/overflow.
+        peaks = np.abs(values).max(axis=1, keepdims=True)
+        scaled = np.divide(values, peaks, out=np.zeros_like(values), where=peaks > 0)
+        norms = np.linalg.norm(scaled, axis=1, keepdims=True)
+        safe_norms = np.where(norms > 0, norms, 1.0)
+        return np.divide(
+            scaled, safe_norms, out=np.zeros_like(values), where=peaks > epsilon / safe_norms
+        )
     else:
         raise ValueError("norm must be 'max' or 'l2'")
     return np.divide(values, scales, out=np.zeros_like(values), where=scales > epsilon)
 
 
-def solve_coefficients_nnls(matrix: np.ndarray, components: np.ndarray) -> np.ndarray:
+def solve_coefficients_nnls(
+    matrix: np.ndarray,
+    components: np.ndarray,
+    *,
+    max_iter: int | None = None,
+    initial_coefficients: np.ndarray | None = None,
+) -> np.ndarray:
     """Fit non-negative coefficients independently for a fixed basis.
 
     Parameters
@@ -56,6 +72,12 @@ def solve_coefficients_nnls(matrix: np.ndarray, components: np.ndarray) -> np.nd
         Sample-by-feature data matrix.
     components : np.ndarray
         Component-by-feature basis matrix.
+    max_iter : int, optional
+        SciPy NNLS iteration limit for each sample. The default is three
+        times the number of nonzero basis rows.
+    initial_coefficients : np.ndarray, optional
+        Optional warm-start guess with shape ``(n_samples, n_components)``
+        for the KKT-certified fast path.
 
     Returns
     -------
@@ -66,11 +88,96 @@ def solve_coefficients_nnls(matrix: np.ndarray, components: np.ndarray) -> np.nd
     basis = np.asarray(components, dtype=float)
     if data.ndim != 2 or basis.ndim != 2:
         raise ValueError("matrix and components must be two-dimensional")
-    if data.shape[1] != basis.shape[1]:
-        raise ValueError("matrix and components must have the same feature count")
+    if data.shape[1] == 0 or data.shape[1] != basis.shape[1]:
+        raise ValueError("matrix and components must have the same positive feature count")
+    if not np.isfinite(data).all() or not np.isfinite(basis).all():
+        raise ValueError("NNLS inputs must be finite")
     if np.any(data < 0) or np.any(basis < 0):
         raise ValueError("NNLS inputs must be non-negative")
-    return np.vstack([nnls(basis.T, row)[0] for row in data])
+    if max_iter is not None and max_iter <= 0:
+        raise ValueError("max_iter must be positive")
+    if initial_coefficients is not None:
+        init_arr = np.asarray(initial_coefficients, dtype=float)
+        if init_arr.shape != (len(data), len(basis)):
+            raise ValueError(
+                f"initial_coefficients shape {init_arr.shape} must match "
+                f"({len(data)}, {len(basis)})"
+            )
+
+    # Changing a component's units rescales its coefficient. Changing a
+    # sample's units rescales its entire solution. Solve in these unitless
+    # coordinates so that pivot selection is independent of either scale.
+    basis_scales = basis.max(axis=1)
+    active = basis_scales > 0
+    weights = np.zeros((len(data), len(basis)))
+    if active.any():
+        scales = basis_scales[active]
+        h_unit = np.ascontiguousarray(basis[active] / scales[:, None])
+        design = np.ascontiguousarray(h_unit.T)
+        sample_scales = data.max(axis=1)
+        nz_samples = np.flatnonzero(sample_scales)
+        n_a = int(nz_samples.size)
+        k_a = int(np.count_nonzero(active))
+        if max_iter is None and n_a >= 8 and 1 <= k_a <= 32:
+            x_unit = data[nz_samples] / sample_scales[nz_samples, None]
+            gram = h_unit @ h_unit.T
+            rhs = x_unit @ h_unit.T
+            diag_g = np.diag(gram)
+            if initial_coefficients is not None:
+                w_init = np.asarray(initial_coefficients, dtype=float)[nz_samples][:, active]
+                w_cand = w_init * (scales[None, :] / sample_scales[nz_samples, None])
+                w_cand = np.where(np.isfinite(w_cand) & (w_cand > 0.0), w_cand, 0.0)
+                n_sweeps = 3
+            else:
+                w_cand = np.zeros((n_a, k_a), dtype=float)
+                n_sweeps = min(24, 4 * k_a)
+            for _ in range(n_sweeps):
+                for j in range(k_a):
+                    if diag_g[j] > 0.0:
+                        updated = w_cand[:, j] + (rhs[:, j] - w_cand @ gram[:, j]) / diag_g[j]
+                        w_cand[:, j] = np.maximum(0.0, updated)
+            supp = w_cand > 1e-12
+            keys = supp.dot(np.int64(1) << np.arange(k_a, dtype=np.int64))
+            w_solved = np.zeros_like(w_cand)
+            solve_ok = np.zeros(n_a, dtype=bool)
+            zero_key = keys == 0
+            if np.any(zero_key):
+                solve_ok[zero_key] = True
+            for key in np.unique(keys[~zero_key]):
+                rows = np.flatnonzero(keys == key)
+                cols = np.flatnonzero(supp[rows[0]])
+                try:
+                    sol = np.linalg.solve(gram[np.ix_(cols, cols)], rhs[rows][:, cols].T).T
+                except np.linalg.LinAlgError:
+                    continue
+                if np.isfinite(sol).all():
+                    w_solved[np.ix_(rows, cols)] = sol
+                    solve_ok[rows] = True
+            primal_ok = solve_ok & np.all(w_solved >= -1e-13, axis=1)
+            w_solved = np.maximum(w_solved, 0.0)
+            grad = w_solved @ gram - rhs
+            active_mask = w_solved > 0.0
+            kkt_scale = np.maximum(1.0, np.max(np.abs(rhs), axis=1))
+            stat_ok = np.max(np.where(active_mask, np.abs(grad), 0.0), axis=1) <= 1e-11 * kkt_scale
+            dual_ok = np.min(np.where(~active_mask, grad, 0.0), axis=1) >= -1e-11 * kkt_scale
+            certified = primal_ok & stat_ok & dual_ok
+            if np.any(certified):
+                weights[np.ix_(nz_samples[certified], active)] = w_solved[certified]
+            uncertified = nz_samples[~certified]
+        else:
+            uncertified = nz_samples
+        for index in uncertified:
+            weights[index, active], _ = nnls(
+                design, data[index] / sample_scales[index], maxiter=max_iter
+            )
+        if np.all(scales == 1.0):
+            # Fitted unit-maximum bases and benchmark bases have this scale.
+            weights *= sample_scales[:, None]
+        else:
+            weights[:, active] = _restore_coefficient_scale(
+                weights[:, active], sample_scales[:, None], scales
+            )
+    return weights
 
 
 def reconstruction_rmse(
@@ -376,42 +483,6 @@ def clique_quality_score(
     regularizer = CliqueRegularizer(edges, weight=1.0, alpha=alpha, reduction="mean")
     value = regularizer.penalty(torch.ones((1, len(basis))), tensor)
     return float(-value.detach().cpu())
-
-
-def periodicity_scores(
-    components: np.ndarray,
-    *,
-    embedding_dimension: int,
-    delay: int,
-) -> np.ndarray:
-    """Compute the sliding-window periodicity score of each component.
-
-    Parameters
-    ----------
-    components : np.ndarray
-        Component-by-time matrix.
-    embedding_dimension : int
-        Number of delayed coordinates, ``M + 1`` in the manuscript.
-    delay : int
-        Delay between coordinates.
-
-    Returns
-    -------
-    np.ndarray
-        One score per component.
-    """
-    basis = normalize_rows(np.asarray(components, dtype=float), norm="max")
-    return np.asarray(
-        [
-            compute_periodicity_score(
-                row,
-                embedding_dim=embedding_dimension,
-                tau=delay,
-            )
-            for row in basis
-        ],
-        dtype=float,
-    )
 
 
 def periodicity_target_loss(scores: np.ndarray, n_periodic: int) -> float:

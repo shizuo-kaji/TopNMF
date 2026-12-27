@@ -1,12 +1,36 @@
 """Vietoris--Rips persistence and time-delay embedding."""
 
-from typing import Any, List, Optional, Sequence
+from dataclasses import dataclass
+from numbers import Integral
+from typing import List, Optional
 
 import gudhi
 import numpy as np
 import torch
+from scipy.spatial.distance import pdist, squareform
+
+try:
+    from gudhi.sklearn.rips_persistence import RipsPersistence
+except ImportError:  # GUDHI 3.8 and 3.9
+    RipsPersistence = None
 
 from . import PersistenceInfo
+
+
+@dataclass(frozen=True)
+class RipsPlan:
+    """Cached Vietoris--Rips critical-edge pairings for trust-region reuse.
+
+    Attributes
+    ----------
+    reference : torch.Tensor
+        Detached snapshot of the point cloud where pairings were computed.
+    pairings : tuple of torch.Tensor
+        Per-dimension index tensors on the target device.
+    """
+
+    reference: torch.Tensor
+    pairings: tuple[torch.Tensor, ...]
 
 
 class TimeDelayEmbeddingTorch(torch.nn.Module):
@@ -29,7 +53,7 @@ class TimeDelayEmbeddingTorch(torch.nn.Module):
         self.delay = delay
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Embed one time series with a strided tensor stack.
+        """Embed one time series as a strided view.
 
         Parameters
         ----------
@@ -51,10 +75,7 @@ class TimeDelayEmbeddingTorch(torch.nn.Module):
                 f"Time series length {N} is too short for embedding "
                 f"with dim={d} and delay={tau}"
             )
-        return torch.stack(
-            [x[i:N - (d - 1) * tau + i] for i in range(0, d * tau, tau)],
-            dim=1,
-        )
+        return x.unfold(0, (d - 1) * tau + 1, 1)[:, ::tau]
 
 
 class GudhiVietorisRipsComplex:
@@ -73,122 +94,232 @@ class GudhiVietorisRipsComplex:
         Maximum edge length for the Rips complex.
     """
 
-    def __init__(self, dim: int = 1, p: int = 2,
-                 max_edge_length: Optional[float] = None) -> None:
-        if dim < 0:
+    def __init__(
+        self,
+        dim: int = 1,
+        p: int = 2,
+        max_edge_length: Optional[float] = None,
+        *,
+        min_dim: int = 0,
+    ) -> None:
+        if isinstance(dim, bool) or not isinstance(dim, Integral) or dim < 0:
             raise ValueError(f"dim must be non-negative, got {dim}")
+        if isinstance(min_dim, bool) or not isinstance(min_dim, Integral) or not (0 <= min_dim <= dim):
+            raise ValueError(f"min_dim must lie in [0, {dim}], got {min_dim}")
         if p != 2:
             raise ValueError("GudhiVietorisRipsComplex currently supports only p=2")
-        if max_edge_length is not None and max_edge_length <= 0:
+        if max_edge_length is not None and not max_edge_length > 0:
             raise ValueError("max_edge_length must be positive when provided")
-        self.dim = dim
+        self.dim = int(dim)
+        self.min_dim = int(min_dim)
         self.p = p
         self.max_edge_length = max_edge_length
 
-    def _extract_indices(
+    def _finite_pairings(
         self,
-        gens: Sequence[Any],
-        h_dim: int,
-        device: torch.device,
-    ) -> torch.Tensor:
-        """Pull generator indices for one homology dimension.
-
-        ``flag_persistence_generators()`` returns
-        ``(dim0_finite (n,3), [dim>=1 arrays (n,4)], dim0_essential, [essential higher])``.
-        Essential generators are intentionally omitted because the built-in
-        Rips objectives operate on finite bars.
+        points: np.ndarray,
+        *,
+        min_dim: Optional[int] = None,
+    ) -> list[np.ndarray]:
+        """Find original point indices for finite persistence intervals.
 
         Parameters
         ----------
-        gens : sequence
-            GUDHI flag-persistence generator tuple.
-        h_dim : int
-            Homology dimension.
-        device : torch.device
-            Destination device.
+        points : np.ndarray
+            Coordinates used to order the edges of the filtration.
+        min_dim : int, optional
+            Lowest homology dimension to extract. Lower dimensions are padded
+            with empty pairing arrays to preserve dimension indexing.
 
         Returns
         -------
-        torch.Tensor
-            Integer generator-index matrix.
+        list of np.ndarray
+            For H0, the creator vertex and the two ends of the death edge.
+            In higher dimensions, the endpoints of the birth and death edges.
         """
-        if h_dim == 0:
-            arr = gens[0]
-            cols = 3
+        eff_min_dim = self.min_dim if min_dim is None else int(min_dim)
+        if not (0 <= eff_min_dim <= self.dim):
+            raise ValueError(f"min_dim must lie in [0, {self.dim}], got {eff_min_dim}")
+        if np.all(points == points[0]):
+            return [
+                np.empty((0, 3 if dim == 0 else 4), dtype=np.int64)
+                for dim in range(self.dim + 1)
+            ]
+        threshold = np.inf if self.max_edge_length is None else self.max_edge_length
+        # A capped graph can be sparse. Keep its sparse simplex construction
+        # rather than allocating a dense matrix of ranks for every possible edge.
+        if RipsPersistence is None or np.isfinite(threshold) or self.dim == 0:
+            tree = gudhi.RipsComplex(points=points, max_edge_length=threshold).create_simplex_tree(
+                max_dimension=self.dim + 1
+            )
+            tree.compute_persistence()
+            h0, higher, _, _ = tree.flag_persistence_generators()
+            h0_entry = np.empty((0, 3), dtype=np.int64) if eff_min_dim > 0 else h0
+            return [h0_entry] + [
+                higher[i] if (i + 1 >= eff_min_dim and i < len(higher)) else np.empty((0, 4), dtype=np.int64)
+                for i in range(self.dim)
+            ]
+
+        n_points = len(points)
+        distances = pdist(points)
+        order = np.argsort(distances, kind="stable")
+        vertices = np.arange(n_points)
+        row_offsets = vertices * (2 * n_points - 1 - vertices) // 2
+
+        def endpoints(rank_ids: np.ndarray) -> np.ndarray:
+            """Decode selected edges from their positions in SciPy's condensed matrix.
+
+            Parameters
+            ----------
+            rank_ids : np.ndarray
+                Zero-based edge ranks.
+
+            Returns
+            -------
+            np.ndarray
+                Corresponding endpoint pairs on the last axis.
+            """
+            positions = order[rank_ids]
+            left = np.searchsorted(row_offsets, positions, side="right") - 1
+            return np.stack((left, left + 1 + positions - row_offsets[left]), axis=-1)
+
+        # Passing ranks makes the diagram coordinates exact identifiers of
+        # the critical *original* edges. The stable ordering refines ties in
+        # lexicographic edge order. Bars within a tie vanish in the true metric.
+        ranks = np.empty(len(order), dtype=np.float64)
+        ranks[order] = np.arange(1, len(order) + 1)
+        homology_dims = list(range(eff_min_dim, self.dim + 1))
+        engine = RipsPersistence(
+            homology_dimensions=homology_dims,
+            input_type="lower distance matrix",
+            num_collapses=int(self.dim > 1 and eff_min_dim == 0),
+            homology_coeff_field=11,
+        )
+        diagrams = engine.fit_transform([squareform(ranks)])[0]
+
+        pairings: list[np.ndarray] = [
+            np.empty((0, 3 if d == 0 else 4), dtype=np.int64)
+            for d in range(eff_min_dim)
+        ]
+        if eff_min_dim == 0:
+            # Finite H0 deaths identify a spanning forest. Replaying just these
+            # merges gives GUDHI's creator vertex and omits zero-length H0 bars.
+            deaths = diagrams[0][:, 1]
+            merge_ids = deaths[np.isfinite(deaths)].astype(np.int64) - 1
+            forest = gudhi.SimplexTree()
+            forest.insert_batch(vertices[None, :], np.zeros(n_points))
+            forest.insert_batch(endpoints(merge_ids).T, distances[order[merge_ids]])
+            forest.compute_persistence()
+            pairings.append(forest.flag_persistence_generators()[0])
+            higher_diagrams = diagrams[1:]
         else:
-            higher = gens[1] if len(gens) > 1 else []
-            arr = higher[h_dim - 1] if h_dim - 1 < len(higher) else None
-            cols = 4
+            higher_diagrams = diagrams
+        for bars in higher_diagrams:
+            ids = bars[np.isfinite(bars).all(axis=1)].astype(np.int64) - 1
+            lengths = distances[order[ids]]
+            positive = lengths[:, 1] > lengths[:, 0]
+            pairings.append(endpoints(ids[positive]).reshape(-1, 4))
+        return pairings
 
-        if arr is None or np.size(arr) == 0:
-            return torch.empty((0, cols), dtype=torch.long, device=device)
-        return torch.as_tensor(np.asarray(arr), dtype=torch.long, device=device)
-
-    def __call__(self, point_cloud: torch.Tensor) -> List[PersistenceInfo]:
-        """Compute differentiable-value Rips persistence.
+    def compute_plan(
+        self,
+        point_cloud: torch.Tensor,
+        *,
+        min_dim: Optional[int] = None,
+    ) -> tuple[List[PersistenceInfo], RipsPlan]:
+        """Compute Rips persistence and return a reusable pairing plan.
 
         Parameters
         ----------
         point_cloud : torch.Tensor
             Point-by-coordinate matrix.
+        min_dim : int, optional
+            Lowest homology dimension to extract.
+
+        Returns
+        -------
+        diagrams, plan : tuple
+            Finite persistence information by dimension and the reusable
+            :class:`RipsPlan`.
+        """
+        if point_cloud.ndim != 2 or point_cloud.numel() == 0:
+            raise ValueError("point_cloud must be a non-empty point-by-coordinate matrix")
+        if not point_cloud.is_floating_point():
+            raise TypeError("point_cloud must be floating point")
+        if not torch.isfinite(point_cloud).all():
+            raise ValueError("point_cloud must contain only finite values")
+        points_np = point_cloud.detach().to(device="cpu", dtype=torch.float64).numpy()
+        pairings = tuple(
+            torch.as_tensor(pairing, dtype=torch.long, device=point_cloud.device)
+            for pairing in self._finite_pairings(points_np, min_dim=min_dim)
+        )
+        plan = RipsPlan(reference=point_cloud.detach().clone(), pairings=pairings)
+        return self.evaluate_plan(point_cloud, plan), plan
+
+    def evaluate_plan(
+        self,
+        point_cloud: torch.Tensor,
+        plan: RipsPlan,
+    ) -> List[PersistenceInfo]:
+        """Gather Rips persistence diagrams from a cached :class:`RipsPlan`.
+
+        Parameters
+        ----------
+        point_cloud : torch.Tensor
+            Current point-by-coordinate matrix.
+        plan : RipsPlan
+            Cached plan produced by :meth:`compute_plan`.
 
         Returns
         -------
         list of PersistenceInfo
             Finite persistence information by dimension.
         """
-        if point_cloud.ndim != 2 or point_cloud.shape[0] == 0:
-            raise ValueError("point_cloud must be a non-empty point-by-coordinate matrix")
-        if not point_cloud.is_floating_point():
-            raise TypeError("point_cloud must be floating point")
-        if not torch.isfinite(point_cloud).all():
-            raise ValueError("point_cloud must contain only finite values")
-        points_np = point_cloud.detach().cpu().numpy()
-        rips = (
-            gudhi.RipsComplex(points=points_np)
-            if self.max_edge_length is None
-            else gudhi.RipsComplex(points=points_np, max_edge_length=float(self.max_edge_length))
-        )
-        simplex_tree = rips.create_simplex_tree(max_dimension=self.dim + 1)
-        simplex_tree.compute_persistence()
-        gens = simplex_tree.flag_persistence_generators()
-
         result: List[PersistenceInfo] = []
-        for h_dim in range(self.dim + 1):
-            indices = self._extract_indices(gens, h_dim, point_cloud.device)
-
-            if indices.shape[0] == 0:
-                result.append(PersistenceInfo(
-                    diagram=torch.empty((0, 2), dtype=point_cloud.dtype,
-                                        device=point_cloud.device),
-                    pairing=torch.empty((0, indices.shape[1]), dtype=torch.long,
-                                        device=point_cloud.device),
-                    dimension=h_dim,
-                    essential=torch.empty((0,), dtype=torch.bool, device=point_cloud.device),
-                ))
-                continue
-
-            # Compute persistence values from generator indices.
+        for h_dim, indices in enumerate(plan.pairings):
             if indices.shape[1] == 4:
                 birth_death = torch.norm(
                     point_cloud[indices[:, (0, 2)]] - point_cloud[indices[:, (1, 3)]],
-                    dim=-1
+                    dim=-1,
                 )
             else:  # 3 columns: H0 finite bars born at filtration 0.
                 deaths = torch.norm(
                     point_cloud[indices[:, 1]] - point_cloud[indices[:, 2]],
-                    dim=-1
+                    dim=-1,
                 )
                 births = torch.zeros_like(deaths)
                 birth_death = torch.stack([births, deaths], dim=1)
-
-            result.append(PersistenceInfo(
-                diagram=birth_death,
-                pairing=indices,
-                dimension=h_dim,
-                essential=torch.zeros(
-                    birth_death.shape[0], dtype=torch.bool, device=point_cloud.device
-                ),
-            ))
-
+            result.append(
+                PersistenceInfo(
+                    diagram=birth_death,
+                    pairing=indices,
+                    dimension=h_dim,
+                    essential=torch.zeros(
+                        birth_death.shape[0], dtype=torch.bool, device=point_cloud.device
+                    ),
+                )
+            )
         return result
+
+    def __call__(
+        self,
+        point_cloud: torch.Tensor,
+        *,
+        min_dim: Optional[int] = None,
+    ) -> List[PersistenceInfo]:
+        """Compute differentiable-value Rips persistence.
+
+        Parameters
+        ----------
+        point_cloud : torch.Tensor
+            Point-by-coordinate matrix.
+        min_dim : int, optional
+            Lowest homology dimension to extract. Lower dimensions are padded
+            with empty diagrams so indexing by dimension stays unchanged.
+
+        Returns
+        -------
+        list of PersistenceInfo
+            Finite persistence information by dimension.
+        """
+        return self.compute_plan(point_cloud, min_dim=min_dim)[0]

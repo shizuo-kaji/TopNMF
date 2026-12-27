@@ -161,7 +161,7 @@
     ctx.restore();
   }
 
-  function drawSuperlevelDiagram(canvas, ph, { threshold = null, showH1 = true, height = 220 } = {}) {
+  function drawSuperlevelDiagram(canvas, ph, { basePh = null, threshold = null, showH1 = true, height = 220 } = {}) {
     const cw = canvas.clientWidth || 260;
     const size = Math.min(cw - 44, height - 34);
     const { ctx, h } = fitCanvas(canvas, cw, height);
@@ -214,6 +214,26 @@
     ctx.fillText("death", 0, 0);
     ctx.restore();
 
+    if (basePh) {
+      ctx.strokeStyle = "#8a939e";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
+      ctx.lineWidth = 1.4;
+      for (const p of basePh.h0 || []) {
+        const r = p.b - p.d > 0.15 ? 4.2 : 2.8;
+        ctx.beginPath();
+        ctx.arc(px(p.b), py(p.d), r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      if (showH1) {
+        for (const p of basePh.h1 || []) {
+          const r = p.b - p.d > 0.15 ? 4.2 : 2.7;
+          ctx.fillRect(px(p.b) - r, py(p.d) - r, 2 * r, 2 * r);
+          ctx.strokeRect(px(p.b) - r, py(p.d) - r, 2 * r, 2 * r);
+        }
+      }
+    }
+
     if (!ph) return;
     // H0 circles (blue)
     ctx.fillStyle = "#2f6fb3";
@@ -233,7 +253,7 @@
     }
   }
 
-  function drawGridCanvas(canvas, flat, offset, R, C, { mode = "intensity", threshold = 0.4, mask = null } = {}) {
+  function drawGridCanvas(canvas, flat, offset, R, C, { mode = "intensity", threshold = 0.4, mask = null, guideRow = null } = {}) {
     if (canvas.width !== C || canvas.height !== R) {
       canvas.width = C;
       canvas.height = R;
@@ -259,6 +279,144 @@
         out[o] = Math.round(out[o] * 0.72 + 208 * 0.28);
         out[o + 1] = Math.round(out[o + 1] * 0.72 + 102 * 0.28);
         out[o + 2] = Math.round(out[o + 2] * 0.72 + 31 * 0.28);
+      }
+    }
+    if (guideRow !== null && guideRow >= 0 && guideRow < R) {
+      for (let c = 0; c < Math.min(3, C); c++) {
+        for (const col of [c, C - 1 - c]) {
+          const o = (guideRow * C + col) * 4;
+          out[o] = 208; out[o + 1] = 92; out[o + 2] = 24; out[o + 3] = 255;
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  const CC_DIRS_4 = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  const CC_DIRS_8 = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
+
+  function drawComponentCanvas(canvas, flat, offset, R, C, { mode = "components", threshold = 0.35, connectivity = "V", guideRow = null } = {}) {
+    if (mode !== "components") {
+      drawGridCanvas(canvas, flat, offset, R, C, { mode, threshold, mask: null, guideRow });
+      return;
+    }
+    if (canvas.width !== C || canvas.height !== R) {
+      canvas.width = C;
+      canvas.height = R;
+    }
+    const N = R * C;
+    const fgDirs = connectivity === "V" ? CC_DIRS_4 : CC_DIRS_8;
+    const bgDirs = connectivity === "V" ? CC_DIRS_8 : CC_DIRS_4;
+    const fg = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      if (flat[offset + i] >= threshold) fg[i] = 1;
+    }
+    // Label foreground components and rank by total intensity mass
+    const compId = new Int32Array(N);
+    compId.fill(-1);
+    const compMass = [];
+    const queue = new Int32Array(N);
+    for (let i = 0; i < N; i++) {
+      if (!fg[i] || compId[i] !== -1) continue;
+      const cid = compMass.length;
+      let mass = 0;
+      let head = 0, tail = 0;
+      queue[tail++] = i;
+      compId[i] = cid;
+      while (head < tail) {
+        const cur = queue[head++];
+        mass += Math.max(0, Math.min(1, flat[offset + cur]));
+        const r = (cur / C) | 0;
+        const c = cur - r * C;
+        for (let k = 0; k < fgDirs.length; k++) {
+          const nr = r + fgDirs[k][0];
+          const nc = c + fgDirs[k][1];
+          if (nr < 0 || nr >= R || nc < 0 || nc >= C) continue;
+          const ni = nr * C + nc;
+          if (!fg[ni] || compId[ni] !== -1) continue;
+          compId[ni] = cid;
+          queue[tail++] = ni;
+        }
+      }
+      compMass.push(mass);
+    }
+    let primaryCid = -1;
+    let bestMass = -1;
+    for (let cid = 0; cid < compMass.length; cid++) {
+      if (compMass[cid] > bestMass) {
+        bestMass = compMass[cid];
+        primaryCid = cid;
+      }
+    }
+
+    // Flood exterior background from border pixels to highlight enclosed loops
+    const exterior = new Uint8Array(N);
+    let head = 0, tail = 0;
+    for (let r = 0; r < R; r++) {
+      for (let c = 0; c < C; c++) {
+        if (r !== 0 && r !== R - 1 && c !== 0 && c !== C - 1) continue;
+        const i = r * C + c;
+        if (!fg[i] && !exterior[i]) {
+          exterior[i] = 1;
+          queue[tail++] = i;
+        }
+      }
+    }
+    while (head < tail) {
+      const cur = queue[head++];
+      const r = (cur / C) | 0;
+      const c = cur - r * C;
+      for (let k = 0; k < bgDirs.length; k++) {
+        const nr = r + bgDirs[k][0];
+        const nc = c + bgDirs[k][1];
+        if (nr < 0 || nr >= R || nc < 0 || nc >= C) continue;
+        const ni = nr * C + nc;
+        if (fg[ni] || exterior[ni]) continue;
+        exterior[ni] = 1;
+        queue[tail++] = ni;
+      }
+    }
+
+    const ctx = canvas.getContext("2d");
+    const img = ctx.createImageData(C, R);
+    const out = img.data;
+    const invFg = 1 / Math.max(1e-6, 1 - threshold);
+    const invBg = 1 / Math.max(1e-6, threshold);
+    for (let i = 0; i < N; i++) {
+      const v = Math.max(0, Math.min(1, flat[offset + i]));
+      const o = i * 4;
+      if (fg[i]) {
+        const s = Math.pow(Math.max(0, Math.min(1, (v - threshold) * invFg)), 0.72);
+        if (compId[i] === primaryCid) {
+          // Primary connected stroke: light slate-blue -> deep navy
+          out[o] = Math.round(196 + (20 - 196) * s);
+          out[o + 1] = Math.round(214 + (56 - 214) * s);
+          out[o + 2] = Math.round(238 + (104 - 238) * s);
+        } else {
+          // Disconnected fragment: soft peach -> vivid terracotta
+          out[o] = Math.round(244 + (208 - 244) * s);
+          out[o + 1] = Math.round(198 + (92 - 198) * s);
+          out[o + 2] = Math.round(168 + (24 - 168) * s);
+        }
+      } else if (!exterior[i]) {
+        // Enclosed loop interior: sky tint
+        const s = Math.max(0, Math.min(1, v * invBg));
+        out[o] = Math.round(216 + (190 - 216) * s);
+        out[o + 1] = Math.round(236 + (216 - 236) * s);
+        out[o + 2] = Math.round(252 + (240 - 252) * s);
+      } else {
+        // Exterior background: faint neutral gray so fading ghost strokes stay subtle
+        const g = Math.round(255 - Math.max(0, Math.min(1, v * invBg)) * 44);
+        out[o] = g; out[o + 1] = g; out[o + 2] = g;
+      }
+      out[o + 3] = 255;
+    }
+    if (guideRow !== null && guideRow >= 0 && guideRow < R) {
+      for (let c = 0; c < Math.min(3, C); c++) {
+        for (const col of [c, C - 1 - c]) {
+          const o = (guideRow * C + col) * 4;
+          out[o] = 208; out[o + 1] = 92; out[o + 2] = 24; out[o + 3] = 255;
+        }
       }
     }
     ctx.putImageData(img, 0, 0);
@@ -576,6 +734,10 @@
   function initCharacters() {
     const controlsRoot = $("#characters-controls");
     const viewsRoot = $("#characters-views");
+    const PRESET_ROMAN = {
+      hangul_clean: ["ga", "da", "la", "gya", "dya", "lya"],
+      hangul_occluded: ["a", "ma", "ga", "ya", "mya", "gya"],
+    };
     const state = {
       preset: "hangul_clean",
       weight: 0.08,
@@ -584,12 +746,12 @@
       init: "nndsvda",
       seed: 0,
       speed: 8,
-      maxIter: 800,
-      viewMode: "intensity",
+      maxIter: 650,
+      viewMode: "components",
       threshold: 0.35,
       showCrit: true,
-      selectedAtom: 0,
-      selectedSample: 0,
+      selectedAtom: 4,
+      selectedSample: 3,
       running: true,
     };
 
@@ -599,112 +761,240 @@
     let curData = SITE[state.preset];
     let curMask = null;
     let curPermMask = null;
+    let XFull = null;
+    let XCleanEval = null;
+    let XDisplay = null;
+    let refAtoms = null;
 
-    // Panels
+    // Helper for plain-English topology status
+    function topoBadge(b0, b1, tb0, tb1, isOccluded) {
+      const ok = b0 === tb0 && b1 === tb1;
+      const pWord = b0 === 1 ? "piece" : "pieces";
+      if (!isOccluded) {
+        return { text: `${b0} ${pWord}${ok ? " ✓" : " ✗"}`, ok };
+      }
+      const lWord = b1 === 1 ? "loop" : "loops";
+      return { text: `${b0} ${b0 === 1 ? "pc" : "pcs"} · ${b1} ${lWord}${ok ? " ✓" : " ✗"}`, ok };
+    }
+
+    function targetText(tb0, tb1, isOccluded) {
+      if (!isOccluded) return "target: 1 piece";
+      return `1 pc · ${tb1} ${tb1 === 1 ? "loop" : "loops"}`;
+    }
+
+    function sampleRmse(predArr, targetArr, maskArr, sampleIdx, d) {
+      const off = sampleIdx * d;
+      let s = 0, c = 0;
+      for (let j = 0; j < d; j++) {
+        if (!maskArr || maskArr[off + j]) {
+          const e = predArr[off + j] - targetArr[off + j];
+          s += e * e;
+          c++;
+        }
+      }
+      return c > 0 ? Math.sqrt(s / c) : NaN;
+    }
+
+    // Panel 1: Observed inputs + live additive decomposition
+    const inputGrid = el("div", { class: "tile-grid cols-3" });
+    const eqTitle = el("span", { class: "sub" });
+    const eqSummary = el("p", { class: "eq-summary" });
+    const topEqWrap = el("div", { class: "eq-terms" });
+    const baseEqWrap = el("div", { class: "eq-terms" });
+    const topEqRecon = el("canvas");
+    const baseEqRecon = el("canvas");
+    const topEqRmse = el("div", { class: "tile-meta", text: "—" });
+    const baseEqRmse = el("div", { class: "tile-meta", text: "—" });
+
+    // Panel 2: Aligned comparison matrix (compact ref strip + TopNMF + Baseline)
+    const refStripGrid = el("div", { class: "tile-grid cols-5 ref-strip-grid" });
     const topGrid = el("div", { class: "tile-grid cols-5" });
     const baseGrid = el("div", { class: "tile-grid cols-5" });
-    const inputGrid = el("div", { class: "tile-grid cols-6" });
-    const pdCanvas = el("canvas", { role: "img", "aria-label": "Persistence diagram of the selected component" });
+    const topTitleLabel = el("span", { class: "basis-row-name", text: "TopNMF (with PH penalty)" });
+    const topSub = el("span", { class: "sub" });
+    const baseTitleLabel = el("span", { class: "basis-row-name" });
+    const baseSub = el("span", { class: "sub" });
+    const loopLegend = el("span", { class: "loop-legend" }, el("i", { style: "background:#cbe4fa;border:1px solid #8cb8de" }), "Enclosed loop interior (H₁ target)");
+    const tickLegend = el("span", { class: "loop-legend" }, el("i", { style: "background:#d05c18;width:12px;height:4px;border-radius:1px" }), "Row-16 edge ticks (unobserved in X)");
+
+    // Panel 3: PD overlay + curves + readout
+    const pdCanvas = el("canvas", { role: "img", "aria-label": "Persistence diagram comparing TopNMF and Baseline for the selected component" });
     const pdTitle = el("span", { class: "sub" });
     const recCanvas = el("canvas", { role: "img", "aria-label": "Atom recovery over snapshots" });
     const rmseCanvas = el("canvas", { role: "img", "aria-label": "Observed training RMSE over snapshots" });
     const factsList = el("ul", { class: "facts" });
     const codeBox = el("pre", { class: "code" });
-    const topSub = el("span", { class: "sub" });
-    const baseSub = el("span", { class: "sub" });
-    const reconCanvas = el("canvas");
-    const reconTitle = el("span", { class: "sub" });
-    const refCanvas = el("canvas");
 
     viewsRoot.append(
       el("div", { class: "panel" },
-        el("h3", {}, el("span", { text: "TopNMF basis (H)" }), topSub),
-        topGrid,
-        el("div", { class: "legend" },
-          el("span", {}, el("i", { style: "background:#2f6fb3" }), "○ creator pixel (birth)"),
-          el("span", {}, el("i", { class: "sq", style: "background:#d0661f" }), "□ destroyer pixel (death)"),
-          el("span", {}, "Click any component to inspect its persistence diagram.")
+        el("h3", {}, el("span", { text: "1. Observed syllables (X) and additive decomposition" }), eqTitle),
+        el("div", { class: "decomp-top" },
+          el("div", { class: "decomp-inputs" },
+            inputGrid,
+            el("div", { class: "caption", text: "Click any syllable (2 × 3) to see how W·H builds it." })
+          ),
+          el("div", { class: "decomp-eq" },
+            el("div", { class: "eq-row" },
+              el("div", { class: "eq-row-label" }, el("b", { text: "TopNMF" })),
+              el("div", { class: "eq-recon" },
+                el("div", { class: "tile-canvas-wrap" }, topEqRecon),
+                el("div", { class: "tile-label", text: "W·H" }),
+                topEqRmse
+              ),
+              el("span", { class: "eq-op", text: "≈" }),
+              topEqWrap
+            ),
+            el("div", { class: "eq-row" },
+              el("div", { class: "eq-row-label" }, el("b", { text: "Baseline" })),
+              el("div", { class: "eq-recon" },
+                el("div", { class: "tile-canvas-wrap" }, baseEqRecon),
+                el("div", { class: "tile-label", text: "W·H" }),
+                baseEqRmse
+              ),
+              el("span", { class: "eq-op", text: "≈" }),
+              baseEqWrap
+            ),
+            eqSummary
+          )
         )
       ),
       el("div", { class: "panel" },
-        el("h3", {}, el("span", { text: "Baseline basis (H)" }), baseSub),
-        baseGrid
+        el("h3", {}, el("span", { text: "2. Learned basis components (H) — aligned to the same 5 columns" }), el("span", { class: "sub", text: "click any component to inspect its diagram" })),
+        el("div", { class: "ref-strip" },
+          el("div", { class: "ref-strip-head", text: "True jamo (unseen during fitting — used only to align columns & measure recovery)" }),
+          refStripGrid
+        ),
+        el("div", { class: "basis-block" },
+          el("div", { class: "basis-row-head" }, topTitleLabel, topSub),
+          topGrid
+        ),
+        el("div", { class: "basis-block" },
+          el("div", { class: "basis-row-head" }, baseTitleLabel, baseSub),
+          baseGrid
+        ),
+        el("div", { class: "legend" },
+          el("span", {}, el("i", { style: "background:#143868" }), "Primary connected stroke"),
+          el("span", {}, el("i", { style: "background:#d05c18" }), "Disconnected fragment (penalized by H₀)"),
+          loopLegend,
+          tickLegend,
+          el("span", {}, el("i", { style: "background:#2f6fb3" }), "○ creator (birth)"),
+          el("span", {}, el("i", { class: "sq", style: "background:#d0661f" }), "□ destroyer (death)")
+        )
       ),
       el("div", { class: "row" },
         el("div", { class: "stack" },
-          el("div", { class: "panel" },
-            el("h3", {}, el("span", { text: "Input syllables (X)" }), el("span", { class: "sub", text: "first 6 shown" })),
-            inputGrid
-          ),
-          el("div", { class: "panel" },
-            el("h3", {}, el("span", { text: "Selected input reconstruction vs ground truth atom" }), reconTitle),
-            el("div", { class: "tile-grid cols-3" },
-              el("div", { class: "tile" }, el("div", { class: "tile-canvas-wrap" }, reconCanvas), el("div", { class: "tile-label", text: "TopNMF W·H" })),
-              el("div", { class: "tile" }, el("div", { class: "tile-canvas-wrap" }, refCanvas), el("div", { class: "tile-label", text: "Ref. jamo" })),
-              el("div", { class: "control note", style: "align-self:center;margin:0", text: "Both factorizations start from the exact same (W₀, H₀). TopNMF adds cubical persistence gradients on H." })
+          el("div", { class: "row equal" },
+            el("div", { class: "panel" },
+              el("h3", {}, el("span", { text: "Atom recovery (cosine match)" }), el("span", { class: "sub", text: "solid: TopNMF · dashed: Baseline" })),
+              recCanvas
+            ),
+            el("div", { class: "panel" },
+              el("h3", {}, el("span", { text: "Training RMSE (observed)" }), el("span", { class: "sub", text: "lower is better" })),
+              rmseCanvas
             )
+          ),
+          el("div", { class: "readout" },
+            el("div", { class: "panel" }, el("h3", { text: "Current iterate" }), factsList),
+            el("div", { class: "panel" }, el("h3", { text: "Corresponding Python configuration" }), codeBox)
           )
         ),
         el("div", { class: "panel" },
-          el("h3", {}, el("span", { text: "Persistence diagram" }), pdTitle),
+          el("h3", {}, el("span", { text: "3. Persistence diagram" }), pdTitle),
           pdCanvas,
           el("div", { class: "legend" },
-            el("span", {}, el("i", { style: "background:#2f6fb3" }), "H₀ finite"),
-            el("span", {}, el("i", { class: "sq", style: "background:#d0661f" }), "H₁ finite")
+            el("span", {}, el("i", { style: "background:#2f6fb3" }), "TopNMF H₀"),
+            el("span", {}, el("i", { class: "sq", style: "background:#d0661f" }), "TopNMF H₁"),
+            el("span", {}, el("i", { style: "background:#fff;border:1.5px solid #8a939e" }), "Baseline (hollow)")
           )
         )
-      ),
-      el("div", { class: "row equal" },
-        el("div", { class: "panel" },
-          el("h3", {}, el("span", { text: "Atom recovery (cosine match)" }), el("span", { class: "sub", text: "solid: TopNMF · dashed: Baseline" })),
-          recCanvas
-        ),
-        el("div", { class: "panel" },
-          el("h3", {}, el("span", { text: "Training RMSE (observed)" }), el("span", { class: "sub", text: "lower is better" })),
-          rmseCanvas
-        )
-      ),
-      el("div", { class: "readout" },
-        el("div", { class: "panel" }, el("h3", { text: "Current iterate" }), factsList),
-        el("div", { class: "panel" }, el("h3", { text: "Corresponding Python configuration" }), codeBox)
       )
     );
 
-    const makeTiles = (gridEl, count, labels, onClick) => {
+    const makeBasisTiles = (gridEl, count, onClick) => {
       gridEl.replaceChildren();
       return Array.from({ length: count }, (_, idx) => {
         const cvs = el("canvas");
         const wrap = el("div", { class: "tile-canvas-wrap" }, cvs);
+        const label = el("div", { class: "tile-label", text: `Comp. ${idx + 1}` });
         const meta = el("div", { class: "tile-meta", text: "—" });
         const card = el("button", { type: "button", class: "tile", onclick: () => onClick(idx) },
-          wrap,
-          el("div", { class: "tile-label", text: labels[idx] }),
-          meta
+          wrap, label, meta
         );
         gridEl.append(card);
-        return { card, wrap, cvs, meta };
+        return { card, wrap, cvs, label, meta };
       });
     };
 
-    let topTiles = [], baseTiles = [], inTiles = [];
-    let refAtoms = null;
-    let XFull = null;
-    let XDisplay = null;
+    const makeEqCards = (wrapEl, count) => {
+      wrapEl.replaceChildren();
+      const cards = [];
+      for (let idx = 0; idx < count; idx++) {
+        if (idx > 0) wrapEl.append(el("span", { class: "eq-op plus", text: "+" }));
+        const cvs = el("canvas");
+        const wBadge = el("div", { class: "eq-weight", text: "0.00×" });
+        const card = el("button", {
+          type: "button",
+          class: "eq-card",
+          onclick: () => { state.selectedAtom = idx; render(lastSnap); },
+        },
+          wBadge,
+          el("div", { class: "tile-canvas-wrap" }, cvs),
+          el("div", { class: "eq-idx", text: `H${idx + 1}` })
+        );
+        wrapEl.append(card);
+        cards.push({ card, cvs, wBadge });
+      }
+      return cards;
+    };
+
+    let refTiles = [], topTiles = [], baseTiles = [], inTiles = [];
+    let topEqCards = [], baseEqCards = [];
 
     function rebuildTiles() {
-      topTiles = makeTiles(topGrid, curData.n_components, curData.atom_labels, idx => {
-        state.selectedAtom = idx;
-        render(lastSnap);
+      const k = curData.n_components;
+      const isOcc = state.preset === "hangul_occluded";
+      refStripGrid.replaceChildren();
+      refTiles = Array.from({ length: k }, (_, idx) => {
+        const cvs = el("canvas");
+        const [tb0, tb1] = curData.targets[idx];
+        const card = el("button", {
+          type: "button",
+          class: "ref-tile",
+          onclick: () => { state.selectedAtom = idx; render(lastSnap); },
+        },
+          el("div", { class: "ref-canvas-wrap" }, cvs),
+          el("div", { class: "ref-label", text: curData.atom_labels[idx] }),
+          el("div", { class: "ref-target", text: targetText(tb0, tb1, isOcc) })
+        );
+        refStripGrid.append(card);
+        return { card, cvs };
       });
-      baseTiles = makeTiles(baseGrid, curData.n_components, curData.atom_labels, idx => {
-        state.selectedAtom = idx;
-        render(lastSnap);
+      topTiles = makeBasisTiles(topGrid, k, idx => { state.selectedAtom = idx; render(lastSnap); });
+      baseTiles = makeBasisTiles(baseGrid, k, idx => { state.selectedAtom = idx; render(lastSnap); });
+      topEqCards = makeEqCards(topEqWrap, k);
+      baseEqCards = makeEqCards(baseEqWrap, k);
+
+      const romans = PRESET_ROMAN[state.preset] || [];
+      inputGrid.replaceChildren();
+      inTiles = Array.from({ length: 6 }, (_, idx) => {
+        const cvs = el("canvas");
+        const rawLab = curData.sample_labels[idx].replace(/ #1$/, "");
+        const labText = romans[idx] ? `${rawLab} ${romans[idx]}` : curData.sample_labels[idx];
+        const card = el("button", {
+          type: "button",
+          class: "tile input-tile",
+          onclick: () => { state.selectedSample = idx; render(lastSnap); },
+        },
+          el("div", { class: "tile-canvas-wrap" }, cvs),
+          el("div", { class: "tile-label", text: labText })
+        );
+        inputGrid.append(card);
+        return { card, cvs, labText };
       });
-      const shownLabels = curData.sample_labels.slice(0, 6);
-      inTiles = makeTiles(inputGrid, shownLabels.length, shownLabels, idx => {
-        state.selectedSample = idx;
-        render(lastSnap);
-      });
+
+      baseTitleLabel.textContent = isOcc ? "TV-NMF (matched TV, λ = 0)" : "Plain NMF (λ = 0, same initialization)";
+      loopLegend.hidden = !isOcc;
+      tickLegend.hidden = !isOcc;
     }
 
     function updateCode() {
@@ -724,7 +1014,7 @@ model = TopologicalNMF(5, regularizers=[
     TotalVariationRegularizer(weight=${state.tvWeight.toFixed(4)}, shape=(32, 32)),
     CallableRegularizer(make_h1_target_penalty(filt, (1, 1, 0, 0, 0)),
         weight=${state.weight.toFixed(3)}, factor="components", scale_degree=0,
-        start_iteration=100, ramp_iterations=100),
+        start_iteration=60, ramp_iterations=80),
 ], optimization=OptimizationConfig(max_iter=${state.maxIter}, learning_rate=${state.lr},
     init="${state.init}", weight_scale="data", patience=0), random_state=${state.seed}).fit(X_obs, mask=obs_mask)
 # browser uses shared Adam lr on W and H and Mulberry32 RNG`;
@@ -738,47 +1028,102 @@ model = TopologicalNMF(5, regularizers=[
       const d = R * C;
       const k = curData.n_components;
       const mode = curData.mode;
+      const isOcc = state.preset === "hangul_occluded";
+      const guideRow = isOcc ? 16 : null;
 
-      topSub.textContent = `iter ${snap.iter} · RMSE ${fmt(snap.top.rmse, 4)} · recovery ${fmt(snap.top.recovery, 4)}`;
-      baseSub.textContent = `iter ${snap.iter} · RMSE ${fmt(snap.base.rmse, 4)} · recovery ${fmt(snap.base.recovery, 4)}`;
+      // Reference strip
+      for (let i = 0; i < k; i++) {
+        drawComponentCanvas(refTiles[i].cvs, refAtoms, i * d, R, C, { mode: "components", threshold: 0.45, connectivity: mode, guideRow });
+        refTiles[i].card.classList.toggle("selected", i === state.selectedAtom);
+      }
 
+      // Aligned basis matrix
       let matchTop = 0, matchBase = 0;
+      const topBettis = [], baseBettis = [];
       for (let i = 0; i < k; i++) {
         const [tb0, tb1] = curData.targets[i];
         const bTop = S.bettiT(snap.top.H, i * d, R, C, mode, state.threshold);
-        const okTop = bTop[0] === tb0 && bTop[1] === tb1;
-        if (okTop) matchTop++;
-        drawGridCanvas(topTiles[i].cvs, snap.top.H, i * d, R, C, { mode: state.viewMode, threshold: state.threshold, mask: curPermMask });
-        topTiles[i].meta.textContent = `β=(${bTop[0]},${bTop[1]})`;
-        topTiles[i].meta.className = `tile-meta ${okTop ? "ok" : "bad"}`;
+        topBettis.push(bTop);
+        const bt = topoBadge(bTop[0], bTop[1], tb0, tb1, isOcc);
+        if (bt.ok) matchTop++;
+        drawComponentCanvas(topTiles[i].cvs, snap.top.H, i * d, R, C, { mode: state.viewMode, threshold: state.threshold, connectivity: mode, guideRow });
+        topTiles[i].label.textContent = `Comp. ${i + 1}`;
+        topTiles[i].meta.textContent = bt.text;
+        topTiles[i].meta.className = `tile-meta ${bt.ok ? "ok" : "bad"}`;
         topTiles[i].card.classList.toggle("selected", i === state.selectedAtom);
         const phTop = snap.top.diagrams[i];
-        const leadTop = state.preset === "hangul_occluded" && phTop && phTop.h1.length > 0 && tb1 === 1 ? phTop.h1[0] : phTop?.h0[0];
+        const leadTop = isOcc && phTop && phTop.h1.length > 0 && tb1 === 1 ? phTop.h1[0] : phTop?.h0[0];
         updateCritMarks(topTiles[i].wrap, leadTop, R, C, state.showCrit);
 
         const bBase = S.bettiT(snap.base.H, i * d, R, C, mode, state.threshold);
-        const okBase = bBase[0] === tb0 && bBase[1] === tb1;
-        if (okBase) matchBase++;
-        drawGridCanvas(baseTiles[i].cvs, snap.base.H, i * d, R, C, { mode: state.viewMode, threshold: state.threshold, mask: curPermMask });
-        baseTiles[i].meta.textContent = `β=(${bBase[0]},${bBase[1]})`;
-        baseTiles[i].meta.className = `tile-meta ${okBase ? "ok" : "bad"}`;
+        baseBettis.push(bBase);
+        const bb = topoBadge(bBase[0], bBase[1], tb0, tb1, isOcc);
+        if (bb.ok) matchBase++;
+        drawComponentCanvas(baseTiles[i].cvs, snap.base.H, i * d, R, C, { mode: state.viewMode, threshold: state.threshold, connectivity: mode, guideRow });
+        baseTiles[i].label.textContent = `Comp. ${i + 1}`;
+        baseTiles[i].meta.textContent = bb.text;
+        baseTiles[i].meta.className = `tile-meta ${bb.ok ? "ok" : "bad"}`;
         baseTiles[i].card.classList.toggle("selected", i === state.selectedAtom);
         const phBase = snap.base.diagrams[i];
-        const leadBase = state.preset === "hangul_occluded" && phBase && phBase.h1.length > 0 && tb1 === 1 ? phBase.h1[0] : phBase?.h0[0];
+        const leadBase = isOcc && phBase && phBase.h1.length > 0 && tb1 === 1 ? phBase.h1[0] : phBase?.h0[0];
         updateCritMarks(baseTiles[i].wrap, leadBase, R, C, state.showCrit);
       }
 
+      const warmupNote = isOcc && snap.iter < 60 ? " · TV warm-up until iter 60" : "";
+      topSub.textContent = `iter ${snap.iter} · recovery ${fmt(snap.top.recovery, 3)} · ${matchTop}/${k} topology match${warmupNote}`;
+      baseSub.textContent = `iter ${snap.iter} · recovery ${fmt(snap.base.recovery, 3)} · ${matchBase}/${k} topology match`;
+
+      // Input 2x3 table
       for (let i = 0; i < inTiles.length; i++) {
         drawGridCanvas(inTiles[i].cvs, XDisplay || XFull, i * d, R, C, { mode: "intensity", mask: curPermMask });
-        inTiles[i].meta.textContent = "obs";
         inTiles[i].card.classList.toggle("selected", i === state.selectedSample);
       }
-      drawGridCanvas(reconCanvas, snap.top.pred, state.selectedSample * d, R, C, { mode: "intensity", mask: curPermMask });
-      drawGridCanvas(refCanvas, refAtoms, state.selectedAtom * d, R, C, { mode: "intensity" });
-      reconTitle.textContent = `${curData.sample_labels[state.selectedSample]} / ${curData.atom_labels[state.selectedAtom]}`;
 
-      pdTitle.textContent = `TopNMF · ${curData.atom_labels[state.selectedAtom]}`;
-      drawSuperlevelDiagram(pdCanvas, snap.top.diagrams[state.selectedAtom], { threshold: state.threshold });
+      // Live additive decomposition of selected syllable
+      const si = state.selectedSample;
+      const selLab = inTiles[si]?.labText || curData.sample_labels[si];
+      eqTitle.textContent = `Syllable ${selLab} — X[${si + 1}] ≈ Σ W[${si + 1}, j] · H[j]`;
+      const topSerr = sampleRmse(snap.top.pred, XDisplay || XFull, curMask, si, d);
+      const baseSerr = sampleRmse(snap.base.pred, XDisplay || XFull, curMask, si, d);
+      drawGridCanvas(topEqRecon, snap.top.pred, si * d, R, C, { mode: "intensity", mask: curPermMask });
+      drawGridCanvas(baseEqRecon, snap.base.pred, si * d, R, C, { mode: "intensity", mask: curPermMask });
+      topEqRmse.textContent = `err ${fmt(topSerr, 3)}`;
+      baseEqRmse.textContent = `err ${fmt(baseSerr, 3)}`;
+
+      let topActive = 0, topFrag = 0, baseActive = 0, baseFrag = 0;
+      for (let j = 0; j < k; j++) {
+        const wT = snap.top.W[si * k + j];
+        const actT = wT >= 0.08;
+        if (actT) {
+          topActive++;
+          if (topBettis[j][0] > 1 || topBettis[j][1] !== curData.targets[j][1]) topFrag++;
+        }
+        topEqCards[j].wBadge.textContent = `${wT.toFixed(2)}×`;
+        topEqCards[j].card.classList.toggle("inactive", !actT);
+        topEqCards[j].card.classList.toggle("selected", j === state.selectedAtom);
+        drawComponentCanvas(topEqCards[j].cvs, snap.top.H, j * d, R, C, { mode: state.viewMode, threshold: state.threshold, connectivity: mode, guideRow });
+
+        const wB = snap.base.W[si * k + j];
+        const actB = wB >= 0.08;
+        if (actB) {
+          baseActive++;
+          if (baseBettis[j][0] > 1 || baseBettis[j][1] !== curData.targets[j][1]) baseFrag++;
+        }
+        baseEqCards[j].wBadge.textContent = `${wB.toFixed(2)}×`;
+        baseEqCards[j].card.classList.toggle("inactive", !actB);
+        baseEqCards[j].card.classList.toggle("selected", j === state.selectedAtom);
+        drawComponentCanvas(baseEqCards[j].cvs, snap.base.H, j * d, R, C, { mode: state.viewMode, threshold: state.threshold, connectivity: mode, guideRow });
+      }
+      const topDesc = topFrag === 0 ? `${topActive} matching part${topActive === 1 ? "" : "s"}` : `${topActive} part${topActive === 1 ? "" : "s"} (${topFrag} mismatched)`;
+      const baseDesc = baseFrag === 0 ? `${baseActive} matching part${baseActive === 1 ? "" : "s"}` : `${baseActive} part${baseActive === 1 ? "" : "s"} (${baseFrag} mismatched)`;
+      eqSummary.textContent = `Active weights (≥ 0.08) for ${selLab}: TopNMF uses ${topDesc} (RMSE ${fmt(topSerr, 3)}); Baseline uses ${baseDesc} (RMSE ${fmt(baseSerr, 3)}).`;
+
+      // Persistence diagram overlay (TopNMF solid vs Baseline hollow)
+      pdTitle.textContent = `Comp. ${state.selectedAtom + 1} · ref ${curData.atom_labels[state.selectedAtom]}`;
+      drawSuperlevelDiagram(pdCanvas, snap.top.diagrams[state.selectedAtom], {
+        basePh: snap.base.diagrams[state.selectedAtom],
+        threshold: state.threshold,
+      });
 
       drawLinePanel(recCanvas, [
         { x: null, y: snap.top.histRec, color: "#2f6fb3", width: 2 },
@@ -793,15 +1138,15 @@ model = TopologicalNMF(5, regularizers=[
         ["Iteration", `${snap.iter} / ${state.maxIter}`],
         ["TopNMF recovery", fmt(snap.top.recovery, 4)],
         ["Baseline recovery", fmt(snap.base.recovery, 4)],
-        ["Betti match", `${matchTop}/${k} vs ${matchBase}/${k}`],
+        ["Topology match", `${matchTop}/${k} vs ${matchBase}/${k}`],
         ["Topo penalty (raw)", fmt(snap.top.topoPenalty ?? snap.top.penalty, 4)],
-        state.preset === "hangul_occluded" ? ["Held-out RMSE (noisy)", `${fmt(snap.top.unobsRmse, 4)} vs ${fmt(snap.base.unobsRmse, 4)}`] : ["TopNMF RMSE", fmt(snap.top.rmse, 4)],
+        isOcc ? ["Held-out RMSE (clean)", `${fmt(snap.top.unobsRmse, 4)} vs ${fmt(snap.base.unobsRmse, 4)}`] : ["Observed RMSE", `${fmt(snap.top.rmse, 4)} vs ${fmt(snap.base.rmse, 4)}`],
       ].map(([l, v]) => `<li><span>${l}</span><b>${v}</b></li>`).join("");
 
       updateCode();
       if (activeTab === "characters") {
         const st = snap.iter >= state.maxIter ? "ready" : state.running ? "busy" : "paused";
-        setStatus(st, `iter ${snap.iter}/${state.maxIter} · RMSE ${fmt(snap.top.rmse, 3)} · recovery ${fmt(snap.top.recovery, 3)}`);
+        setStatus(st, `iter ${snap.iter}/${state.maxIter} · topology ${matchTop}/${k} vs ${matchBase}/${k} · rec ${fmt(snap.top.recovery, 3)}`);
       }
     }
 
@@ -821,6 +1166,7 @@ model = TopologicalNMF(5, regularizers=[
       const [R, C] = curData.shape;
       const d = R * C;
       XFull = S.decodeU8B64(curData.X_b64, curData.X_max);
+      XCleanEval = curData.X_clean_b64 ? S.decodeU8B64(curData.X_clean_b64, curData.X_max) : XFull;
       refAtoms = S.decodeU8B64(curData.atoms_b64, 1.0);
       curMask = null;
       curPermMask = null;
@@ -841,15 +1187,20 @@ model = TopologicalNMF(5, regularizers=[
           }
         }
         task = "h1_target";
-        startIter = 100;
-        rampIter = 100;
+        startIter = 60;
+        rampIter = 80;
         weightScale = "data";
         baseTvWeight = state.tvWeight;
       }
 
       XDisplay = Xuse;
-      state.selectedAtom = 0;
-      state.selectedSample = 0;
+      if (state.preset === "hangul_clean") {
+        state.selectedSample = 3; // 갸 (gya)
+        state.selectedAtom = 4;   // ㅑ (ya)
+      } else {
+        state.selectedSample = 0; // 아 #1 (a)
+        state.selectedAtom = 0;   // ㅇ (ng)
+      }
       rebuildTiles();
       state.running = true;
       refreshControls();
@@ -862,7 +1213,7 @@ model = TopologicalNMF(5, regularizers=[
         C,
         mode: curData.mode,
         X: Xuse,
-        XClean: XFull,
+        XClean: XCleanEval,
         mask: curMask,
         ref: refAtoms,
         h1Targets: curData.h1_targets || null,
@@ -915,16 +1266,19 @@ model = TopologicalNMF(5, regularizers=[
       { type: "segment", key: "init", options: [["nndsvda", "NNDSVDa"], ["nndsvdar", "NNDSVDar"], ["random", "Random"]] },
       { type: "select", key: "seed", label: "Random seed", numeric: true, options: [["0", "0"], ["1", "1"], ["2", "2"]] },
       { type: "heading", label: "Display" },
-      { type: "segment", key: "viewMode", options: [["intensity", "Intensity"], ["binary", "Superlevel"]] },
+      { type: "segment", key: "viewMode", options: [["components", "Components"], ["intensity", "Grayscale"], ["binary", "Binary"]] },
       { type: "slider", key: "threshold", label: "Threshold t", min: 0.1, max: 0.8, step: 0.01, fmt: v => v.toFixed(2) },
       { type: "checkbox", key: "showCrit", label: "Show creator ○ / destroyer □" },
       { type: "note", text: st => st.preset === "hangul_clean"
         ? "Clean 32×32 syllables split at col 21 into 5 exact jamo. Baseline is plain NMF (λ = 0)."
-        : "Row 16 (32 px) is unobserved in every frame. Baseline is TV-NMF with matched TV weight." },
+        : "24 noisy exposures with row 16 permanently missing (12% per-frame dropout). Baseline is TV-NMF with matched TV weight." },
     ], key => {
       if (key === "preset") {
-        if (state.preset === "hangul_clean") { state.weight = 0.08; state.tvWeight = 0; state.maxIter = 800; state.threshold = 0.35; }
-        else { state.weight = 0.06; state.tvWeight = 0.0005; state.maxIter = 800; state.threshold = 0.40; }
+        if (state.preset === "hangul_clean") {
+          state.weight = 0.08; state.tvWeight = 0; state.lr = 0.012; state.init = "nndsvda"; state.maxIter = 650; state.threshold = 0.35;
+        } else {
+          state.weight = 0.10; state.tvWeight = 0.0010; state.lr = 0.014; state.init = "nndsvdar"; state.maxIter = 650; state.threshold = 0.40;
+        }
         reset();
       } else if (key === "init" || key === "seed") {
         reset();

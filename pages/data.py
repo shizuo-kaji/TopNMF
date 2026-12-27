@@ -190,25 +190,20 @@ def build_hangul_occluded() -> dict[str, object]:
     labels = ("아", "마", "가", "야", "먀", "갸")
     arr, atoms = _render_syllables(labels, size=32, font_size=24, split_col=19)
     shape = (32, 32)
-    rng = np.random.default_rng(17)
-    n_frames = 18
+    rng = np.random.default_rng(2026)
+    n_frames = 24
     W_true = np.zeros((n_frames, 5), dtype=np.float32)
     for i in range(n_frames):
-        c_idx = i % 3
-        v_idx = 3 if (i // 3) % 2 == 0 else 4
-        if i < 6:
-            W_true[i, c_idx] = 1.0
-            W_true[i, v_idx] = 1.0
-        else:
-            W_true[i, c_idx] = float(rng.uniform(0.55, 1.0))
-            W_true[i, v_idx] = float(rng.uniform(0.55, 1.0))
+        syl = i % 6
+        W_true[i, syl % 3] = float(rng.uniform(0.55, 1.25))
+        W_true[i, 3 if syl < 3 else 4] = float(rng.uniform(0.55, 1.25))
     X_clean = W_true @ atoms.reshape(5, -1)
-    X_noisy = np.clip(X_clean + rng.normal(0.0, 0.02, size=X_clean.shape), 0.0, 1.0)
+    X_noisy = np.clip(X_clean + rng.normal(0.0, 0.025, size=X_clean.shape), 0.0, None)
     x_max = float(X_noisy.max())
 
     perm_mask = np.ones(shape, dtype=np.uint8)
     perm_mask[16, :] = 0
-    frame_drop = (rng.random((n_frames, 32 * 32)) > 0.10).astype(np.uint8)
+    frame_drop = (rng.random((n_frames, 32 * 32)) > 0.12).astype(np.uint8)
 
     ref_betti = [_betti_u8((atoms[k] * 255).astype(np.uint8), 115, mode="T") for k in range(5)]
     assert ref_betti == [(1, 1), (1, 1), (1, 0), (1, 0), (1, 0)], f"Unexpected Hangul Betti: {ref_betti}"
@@ -217,13 +212,14 @@ def build_hangul_occluded() -> dict[str, object]:
         "shape": [32, 32],
         "n_samples": n_frames,
         "n_components": 5,
-        "sample_labels": [f"{labels[i % 6]} #{i + 1}" for i in range(n_frames)],
+        "sample_labels": [f"{labels[i % 6]} #{i // 6 + 1}" for i in range(n_frames)],
         "atom_labels": ["ㅇ (ng)", "ㅁ (m)", "ㄱ (g)", "ㅏ (a)", "ㅑ (ya)"],
         "targets": [[1, 1], [1, 1], [1, 0], [1, 0], [1, 0]],
         "h1_targets": [1.0, 1.0, 0.0, 0.0, 0.0],
         "mode": "T",
         "X_max": round(x_max, 5),
         "X_b64": _u8_b64(X_noisy, x_max),
+        "X_clean_b64": _u8_b64(X_clean, x_max),
         "atoms_b64": _u8_b64(atoms.reshape(5, -1), 1.0),
         "permanent_mask_b64": _bits_b64(perm_mask.ravel()),
         "frame_drop_b64": _bits_b64(frame_drop),

@@ -9,10 +9,10 @@
 <main id="main">
   <section class="tab" id="tab-characters" role="tabpanel" aria-label="Character decomposition">
     <p class="intro">
-      Six Hangul syllables decompose exactly into five consonant and vowel components (jamo).
-      Without topological regularization, NMF splits strokes into disconnected fragments with similar reconstruction error.
-      Penalizing finite superlevel <em>H</em><sub>0</sub> squared persistence drives each learned basis row toward a single connected component.
-      Watch both factorizations evolve side by side from the same initialization.
+      Only the composite Hangul syllable images <var>X</var> are given during fitting (no part templates or labels).
+      Because many factorizations <var>X</var> ≈ <var>W</var><var>H</var> reconstruct the syllables with low error, plain NMF splits strokes into
+      <strong>disconnected fragments</strong> (orange). Penalizing superlevel persistence drives each basis row toward a
+      <strong>single connected stroke</strong> (navy) with the target loop count (sky interior).
     </p>
     <div class="layout">
       <aside class="controls" id="characters-controls"></aside>

@@ -241,6 +241,126 @@ input[type="range"] { accent-color: var(--accent); margin: 2px 0; cursor: pointe
 .tile-meta.ok { color: var(--ok); font-weight: 600; }
 .tile-meta.bad { color: var(--bad); }
 
+/* Character decomposition storytelling layout */
+.decomp-top {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.decomp-inputs .tile-grid { gap: 6px; }
+.input-tile { padding: 3px; }
+.input-tile .tile-label { font-size: 11px; margin-top: 3px; }
+
+.decomp-eq {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  align-content: center;
+}
+.eq-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fafbfc;
+  min-width: 0;
+}
+.eq-row-label { width: 58px; flex: none; font-size: 12.5px; color: var(--ink); }
+.eq-recon {
+  width: 62px;
+  flex: none;
+  border: 1.5px solid var(--line);
+  border-radius: 5px;
+  padding: 3px;
+  background: #fff;
+  text-align: center;
+}
+.eq-recon .tile-label { font-size: 10px; margin-top: 2px; }
+.eq-recon .tile-meta { font-size: 9.5px; }
+.eq-op { font: 600 15px var(--mono); color: var(--muted); flex: none; }
+.eq-op.plus { font-size: 13px; color: var(--faint); }
+.eq-terms {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.eq-card {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 72px;
+  border: 1.5px solid var(--line);
+  border-radius: 5px;
+  padding: 3px;
+  background: #fff;
+  cursor: pointer;
+  text-align: center;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+.eq-card:hover { border-color: #9ab5d4; }
+.eq-card.selected { border-color: var(--accent); background: #f4f8fd; }
+.eq-card.inactive { opacity: 0.24; }
+.eq-weight { font: 600 10.5px var(--mono); color: var(--ink); margin-bottom: 2px; }
+.eq-idx { font: 10px var(--mono); color: var(--muted); margin-top: 2px; }
+.eq-summary { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+.ref-strip {
+  padding: 6px 8px 8px;
+  margin-bottom: 10px;
+  background: #f7f8fa;
+  border: 1px dashed var(--line);
+  border-radius: 7px;
+}
+.ref-strip-head {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.ref-strip-grid { gap: 8px; }
+.ref-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 3px 4px;
+  background: transparent;
+  cursor: pointer;
+  text-align: center;
+  min-width: 0;
+}
+.ref-tile:hover { background: #eef1f5; }
+.ref-tile.selected { border-color: var(--accent); background: #eef4fc; }
+.ref-canvas-wrap {
+  width: 100%;
+  max-width: 56px;
+  aspect-ratio: 1;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.ref-canvas-wrap canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+.ref-label { font: 600 11.5px var(--mono); color: var(--ink); margin-top: 3px; }
+.ref-target { font: 10.5px var(--mono); color: var(--muted); }
+
+.basis-block { margin-bottom: 10px; }
+.basis-block:last-of-type { margin-bottom: 4px; }
+.basis-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 6px;
+}
+.basis-row-name { font-size: 12.5px; font-weight: 700; color: var(--ink); }
+.basis-row-head .sub { font: 11.5px var(--mono); color: var(--muted); }
+
 .crit-mark {
   position: absolute;
   width: 9px;
@@ -400,7 +520,7 @@ th { background: #f3f5f8; font-weight: 600; }
 /* ------------------------------------------------------------ responsive */
 
 @media (max-width: 1120px) {
-  .row, .row.equal, .readout { grid-template-columns: 1fr; }
+  .row, .row.equal, .readout, .decomp-top { grid-template-columns: 1fr; }
   .manual { grid-template-columns: 200px minmax(0, 1fr); }
   .toc { display: none; }
 }
@@ -424,6 +544,11 @@ th { background: #f3f5f8; font-weight: 600; }
   .tile-grid.cols-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .tile-grid.cols-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .tile-grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .eq-row { flex-wrap: wrap; gap: 6px; }
+  .eq-row-label { width: auto; }
+  .eq-recon { width: 52px; }
+  .eq-terms { flex-basis: 100%; }
+  .eq-op.plus { display: none; }
   .row.graphs-top { grid-template-columns: 1fr; }
   .chapter { padding: 14px 16px 20px; }
   .chapters div { columns: 1; }

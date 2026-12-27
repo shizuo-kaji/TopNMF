@@ -97,16 +97,18 @@ def test_site_data_hangul_invariants() -> None:
     r_o, c_o = occ["shape"]
     assert (r_o, c_o) == (32, 32)
     assert occ["mode"] == "T"
-    assert occ["n_samples"] == 18
+    assert occ["n_samples"] == 24
     assert occ["n_components"] == 5
     assert occ["targets"] == [[1, 1], [1, 1], [1, 0], [1, 0], [1, 0]]
     assert occ["h1_targets"] == [1.0, 1.0, 0.0, 0.0, 0.0]
-    X_occ = _decode_u8_b64(occ["X_b64"], occ["X_max"]).reshape(18, r_o * c_o)
+    X_occ = _decode_u8_b64(occ["X_b64"], occ["X_max"]).reshape(24, r_o * c_o)
+    X_occ_clean = _decode_u8_b64(occ["X_clean_b64"], occ["X_max"]).reshape(24, r_o * c_o)
     atoms_occ = _decode_u8_b64(occ["atoms_b64"], 1.0).reshape(5, r_o * c_o)
     perm_mask = _decode_mask_b64(occ["permanent_mask_b64"]).reshape(r_o, c_o)
-    frame_drop = _decode_mask_b64(occ["frame_drop_b64"]).reshape(18, r_o * c_o)
-    assert X_occ.shape == (18, 1024)
-    assert frame_drop.shape == (18, 1024)
+    frame_drop = _decode_mask_b64(occ["frame_drop_b64"]).reshape(24, r_o * c_o)
+    assert X_occ.shape == (24, 1024)
+    assert X_occ_clean.shape == (24, 1024)
+    assert frame_drop.shape == (24, 1024)
     assert np.all(perm_mask[16, :] == 0)
     assert int(perm_mask.sum()) == 32 * 31
     ref_betti = [_betti((atoms_occ[k].reshape(r_o, c_o) * 255).astype(np.uint8), 115, mode="T") for k in range(5)]
@@ -273,6 +275,29 @@ const sess = new S.DualSession({
 });
 const snap = sess.step(600);
 
+const ho = data.hangul_occluded;
+const hoFull = S.decodeU8B64(ho.X_b64, ho.X_max);
+const hoClean = S.decodeU8B64(ho.X_clean_b64, ho.X_max);
+const hoPm = S.decodeMaskB64(ho.permanent_mask_b64);
+const hoFd = S.decodeMaskB64(ho.frame_drop_b64);
+const hoMask = new Uint8Array(ho.n_samples * 1024);
+const hoUse = new Float64Array(hoFull.length);
+for (let i = 0; i < ho.n_samples; i++) {
+  for (let j = 0; j < 1024; j++) {
+    const m = hoPm[j] & hoFd[i * 1024 + j];
+    hoMask[i * 1024 + j] = m;
+    hoUse[i * 1024 + j] = m ? hoFull[i * 1024 + j] : 0;
+  }
+}
+const sessOcc = new S.DualSession({
+  task: "h1_target", n: ho.n_samples, d: 1024, k: 5, R: 32, C: 32, mode: "T",
+  X: hoUse, XClean: hoClean, mask: hoMask, ref: S.decodeU8B64(ho.atoms_b64, 1.0),
+  h1Targets: ho.h1_targets, weight: 0.10, tvWeight: 0.001, baseTvWeight: 0.001,
+  baseMatchesTv: true, weightScale: "data", lr: 0.014, startIter: 60, rampIter: 80,
+  init: "nndsvdar", seed: 0, constraint: "unit_max", threshold: 0.40,
+});
+const snapOcc = sessOcc.step(650);
+
 process.stdout.write(JSON.stringify({
   ph,
   cpScore: cp.score,
@@ -280,6 +305,9 @@ process.stdout.write(JSON.stringify({
   hangulTopRec: snap.top.recovery,
   hangulBaseRec: snap.base.recovery,
   hangulTopBetti: snap.top.bettis,
+  occTopRec: snapOcc.top.recovery,
+  occTopBetti: snapOcc.top.bettis,
+  occBaseBetti: snapOcc.base.bettis,
 }));
 """
     proc = subprocess.run(
@@ -305,6 +333,10 @@ process.stdout.write(JSON.stringify({
     assert float(out["hangulTopRec"]) > 0.99
     assert float(out["hangulBaseRec"]) < 0.85
     assert out["hangulTopBetti"] == [[1, 0]] * 5
+    occ_targets = [[1, 1], [1, 1], [1, 0], [1, 0], [1, 0]]
+    assert float(out["occTopRec"]) > 0.97
+    assert out["occTopBetti"] == occ_targets
+    assert sum(1 for b, t in zip(out["occBaseBetti"], occ_targets) if b == t) <= 2
 
 
 def test_solver_js_gradients_and_masked_edge_cases() -> None:

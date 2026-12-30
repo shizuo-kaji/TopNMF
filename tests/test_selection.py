@@ -236,7 +236,7 @@ def test_noise_budget_and_masked_cv_reject_extreme_overregularization() -> None:
 
 
 def test_selection_compat_vp_delayed_float32_and_breakpoints() -> None:
-    # F11: exact lower-envelope breakpoints catch hidden middle line.
+    # Exact lower-envelope breakpoints catch hidden middle line.
     dummy = np.zeros((1, 1))
     cands = [
         PathCandidate(dummy, dummy, 0.0, (10.0,), 0.0, 0.0, True),
@@ -246,7 +246,7 @@ def test_selection_compat_vp_delayed_float32_and_breakpoints() -> None:
     bps = _lower_envelope_breakpoints(cands, np.array([1.0]), 10.0)
     np.testing.assert_allclose(bps, (2.0 / 3.0, 1.5), atol=1e-12)
 
-    # F3: fit_multistart with n_components > min(X.shape).
+    # fit_multistart with n_components > min(X.shape).
     tall_or_wide = np.array([[1.0, 0.2, 0.8, 0.3], [0.2, 1.0, 0.4, 0.9]], dtype=float)
     ms_over = fit_multistart(
         tall_or_wide,
@@ -257,7 +257,7 @@ def test_selection_compat_vp_delayed_float32_and_breakpoints() -> None:
     )
     assert ms_over.model.components_ is not None
 
-    # F3 + F4 + F12 + F13 + F14: fit_auto with VP warmup, delayed term, zero-weight term, float32 captured tensor.
+    # fit_auto with VP warmup, delayed term, zero-weight term, float32 captured tensor.
     rng = np.random.default_rng(4)
     data = np.maximum(0.0, rng.uniform(0.1, 1.0, size=(10, 2)) @ rng.uniform(0.1, 1.0, size=(2, 8))).astype(np.float32)
     mask_w = torch.ones((2, 8), dtype=torch.float32)
@@ -283,7 +283,7 @@ def test_selection_compat_vp_delayed_float32_and_breakpoints() -> None:
     )
     model.fit_auto(data, weights=(1e-3, 1e-2, 1e-1), criterion="pareto", n_starts=1)
     assert model.selection_result_ is not None
-    # F13: subsequent fit() clears selection_result_.
+    # Subsequent fit() clears selection_result_.
     model.fit(data)
     assert model.selection_result_ is None
 

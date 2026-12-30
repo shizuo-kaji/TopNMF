@@ -69,8 +69,13 @@ venv.bak/
 /.claude/
 /.codex/
 /.serena/
-/AGENTS.md
-/CLAUDE.md
+**/.codex_work/
+**/AGENTS.md
+**/agents.md
+CLAUDE.md
+GEMINI.md
+**/HANDOFF.md
+desktop.ini
 /paper/
 /notebook/data/
 /notebook/output/
